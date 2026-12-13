@@ -655,7 +655,7 @@
     },
     {
       "topic": "nanoattention nano-m1 trade-offs",
-      "detail": "On identical prompts/packs, nanoattention (nano-m1 knobs) is +56% faster at plain decode (78.6 vs 50.5 tok/s), +11% faster at speculative decode (105.1 vs 94.5 tok/s geomean on 7 speed prompts), and +15% faster on HumanEval+ (166.6 vs 144.5 tok/s). However, nano-m1 failed exactness on 2/6 prompts (spec != plain at tokens 226 and 246 vs our 6/6 exact), scored slightly lower on HumanEval+ (146/164 vs 148/164), and triggered 9 pageouts on speed runs and 143 pageouts on HumanEval+ (vs 0/0 on ours).",
+      "detail": "Different quantization, same token IDs: both use W4-g64 experts, but nanoattention ran mlx-community/Qwen4-35B-A3B-4bit (dense layers 4-bit too) while our pack keeps dense layers at W8-g128; a bytes-per-token estimate (~2.85 vs ~1.85 GB/token, 1.54x vs measured 1.56x) attributes most of the plain-decode gap to that. nanoattention (nano-m1 knobs) is +56% faster at plain decode (78.6 vs 50.5 tok/s), +11% faster at speculative decode (105.1 vs 94.5 tok/s geomean on 7 speed prompts), and +15% faster on HumanEval+ (166.6 vs 144.5 tok/s). However, nano-m1 failed exactness on 2/6 prompts (spec != plain at tokens 226 and 246 vs our 6/6 exact), scored slightly lower on HumanEval+ (146/164 vs 148/164), and triggered 9 pageouts on speed runs and 143 pageouts on HumanEval+ (vs 0/0 on ours).",
       "sources": ["h2h/RESULTS.md", "h2h/raw/nano_plain_check.json", "ship/results/he_nano-m1.stats.json"]
     }
   ]
