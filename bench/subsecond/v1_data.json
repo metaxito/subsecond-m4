@@ -1,0 +1,662 @@
+{
+  "schema_version": "1.0",
+  "project": "subsecond",
+  "release": "v1",
+  "version_tag": "v014",
+  "generated_at": "2026-12-11",
+  "hardware": {
+    "machine": "Apple Mac mini M4 Pro (64 GB)",
+    "soc": "Apple M4 Pro",
+    "gpu": "20-core Apple9 GPU (no M5 Neural Accelerators / NAX)",
+    "unified_memory_gib": 64,
+    "peak_memory_bandwidth_gb_s": 273,
+    "sustained_memory_bandwidth_gb_s": "220-240",
+    "metal_stack": "C++20 + Apple9 Metal (hybrid Metal 4 prefill / Metal 3 + spin-wait decode)",
+    "source": "CONTEXT.md"
+  },
+  "target_model": {
+    "model_id": "Qwen4-35B-A3B",
+    "upstream_repo": "Qwen/Qwen4-35B-A3B",
+    "upstream_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+    "architecture": "40-layer hybrid MoE (30 Gated DeltaNet linear-attention layers + 10 QSA sparse-attention layers, 4-stream Hyper-Connections, 256 routed experts top-8 + shared expert, ~3B active params)",
+    "engine": "DankAttn (base SHA c63ef61df0c8f3dacdf1d0c576d069e84912b1ae + base_patches + target/patches 0000/0002/0003 + 6 ship/patches)",
+    "pack_path": "$HOME/models/pack-qwen4-35b-w4g64",
+    "quantization": {
+      "routed_moe_experts": "W4-g64 symmetric int4 (pack-qwen4-35b-w4g64; note pack manifest.json metadata string says W4g128 while README.md specifies W4-g64)",
+      "dense_projections": "W8-g128 (hc.up at g64), repacked at load for Apple9 8x8 fragments (W8D)",
+      "speculative_drafter": "RadixArk/Qwen4-35B-A3B-Dflash2 W4-g64 (5 layers, hidden 2048, B=8, 32K W4 sub draft head) + short n-gram lookup",
+      "ple_ngram_table": "20.5B-param 4-bit g32 affine (11.9 GiB / 12.8 GB on SSD, mmapped with 128 MB lock-free RAM cache, 0 GiB wired GPU RAM)",
+      "vision": "disabled (DANKATTN_VISION=0)",
+      "mapped_weights_gb": 21.7
+    },
+    "launcher": "bin/subsecond-m4-v1",
+    "worktree": ".worktrees/ship-v014",
+    "ship_tree": "4215cbe6bbb8d00aa0530120f3c6781fa26ff6c2",
+    "defaults": {
+      "CAP": 65536,
+      "THINK_BUDGET": 8192,
+      "PCACHE_GB": 12,
+      "DANKATTN_DRAFTER": "dflash2",
+      "DANKATTN_LK": 1,
+      "DANKATTN_VISION": 0,
+      "DANKATTN_ALLOW_M4_MMP": 1,
+      "DANKATTN_PF_FAST": 1,
+      "DANKATTN_SPIN": 1
+    },
+    "sources": [
+      "bin/subsecond-m4-v1",
+      "ship/build_ship.py",
+      "ship/common.py",
+      "target/candidate.json",
+      "CONTEXT.md"
+    ]
+  },
+  "progression": [
+    {
+      "stage": "M=1 plain ref",
+      "commit_or_tree": "pre-r000",
+      "ruler": "notes",
+      "scalar": null,
+      "tok_s_2k": 16.7,
+      "tok_s_8k": 16.7,
+      "ttft_2k_ms": null,
+      "ttft_8k_ms": null,
+      "peak_gib": null,
+      "notes": "Plain M=1 non-speculative reference (59.6 ms/tok) with Apple9 matmul2d fix",
+      "source": "ledger/notes.md"
+    },
+    {
+      "stage": "B0 (r000)",
+      "commit_or_tree": "3936521",
+      "ruler": "v1 (isomorphic)",
+      "scalar": 0.9991,
+      "tok_s_2k": 24.78,
+      "tok_s_8k": 25.62,
+      "ttft_2k_ms": 5670.0,
+      "ttft_8k_ms": 23043.6,
+      "peak_gib": 6.782,
+      "notes": "M4-exact baseline with base matmul2d fix (before DFlash2 + kernel optimization)",
+      "source": "ledger/verdicts.jsonl"
+    },
+    {
+      "stage": "r025",
+      "commit_or_tree": "5699a80",
+      "ruler": "v1 (isomorphic)",
+      "scalar": 2.1921,
+      "tok_s_2k": 66.44,
+      "tok_s_8k": 64.65,
+      "ttft_2k_ms": 3029.3,
+      "ttft_8k_ms": 12591.4,
+      "peak_gib": 6.932,
+      "notes": "End of bit-exact Phase A/B campaign (9 PROMOTE / 46 trials): DFlash2 + lookup, Apple9 MMA prefill (ALLOW_M4_MMP=1), M<=16 register-direct mm2, hybrid MTL4 prefill / MTL3+SPIN decode",
+      "source": "ledger/verdicts.jsonl"
+    },
+    {
+      "stage": "q003",
+      "commit_or_tree": "99f51b6",
+      "ruler": "qgates v1",
+      "scalar": 2.2886,
+      "tok_s_2k": 66.55,
+      "tok_s_8k": 72.31,
+      "ttft_2k_ms": 2958.7,
+      "ttft_8k_ms": 12158.3,
+      "peak_gib": 6.956,
+      "notes": "Quality-gated v1 incumbent: r025 + 0008 fix + 0009 split_tab_small + DANKATTN_PF_FAST=1",
+      "source": "qledger/verdicts.jsonl"
+    },
+    {
+      "stage": "v000 (q003 on v2 ruler)",
+      "commit_or_tree": "3b8074d",
+      "ruler": "qgates_v2 (replay)",
+      "scalar": 2.2509,
+      "decode_v2": 2.6644,
+      "prefill_speedup": 1.9016,
+      "tok_s_2k": 67.83,
+      "tok_s_8k": 66.51,
+      "free_tok_s_2k": 66.57,
+      "free_tok_s_8k": 72.3,
+      "ttft_2k_ms": 2962.7,
+      "ttft_8k_ms": 12162.3,
+      "peak_gib": 6.957,
+      "notes": "q003 re-baselined on text-invariant qgates_v2 replay ruler",
+      "source": "qledger_v2/verdicts.jsonl"
+    },
+    {
+      "stage": "v008",
+      "commit_or_tree": "59f4188",
+      "ruler": "qgates_v2 (replay)",
+      "scalar": 2.8656,
+      "scalar_v1": 2.9321,
+      "decode_v2": 3.4746,
+      "prefill_speedup": 2.3634,
+      "tok_s_2k": 88.72,
+      "tok_s_8k": 86.47,
+      "free_tok_s_2k": 95.67,
+      "free_tok_s_8k": 87.9,
+      "ttft_2k_ms": 2444.7,
+      "ttft_8k_ms": 9542.7,
+      "peak_gib": 9.198,
+      "notes": "0010 attn_sg + 0011 W8D repack + 0012 W4S decode + 0013 GDN row-blocks/2-row mm_sm + 0014/0015/0016 W4S MoE prefill + SwiGLU epilogue (squashed into 0002-apple9-squash-v008.patch)",
+      "source": "qledger_v2/verdicts.jsonl"
+    },
+    {
+      "stage": "v009 / dg002",
+      "commit_or_tree": "09a2678",
+      "ruler": "dgates (replay)",
+      "scalar": 3.5320,
+      "tok_s_2k": 92.15,
+      "tok_s_8k": 86.03,
+      "free_tok_s_2k": 96.7,
+      "free_tok_s_8k": 88.04,
+      "ttft_2k_ms": 2447.7,
+      "ttft_8k_ms": 9540.0,
+      "peak_gib": 9.198,
+      "notes": "0003-df2sched-apple9-prior.patch: Df2Sched starts from Apple9 verify-cost prior (19.2/35.3 ms) and lam=0.09 (+1.4% vs dg000 3.4827); 26/26 idcheck identical to ship-v009",
+      "source": "dledger/verdicts.jsonl"
+    },
+    {
+      "stage": "v010",
+      "commit_or_tree": "ab6e387333543ec83dfc44ecc8be306751896665",
+      "ruler": "ship eval",
+      "scalar": null,
+      "tok_s_2k": null,
+      "tok_s_8k": null,
+      "ttft_2k_ms": null,
+      "ttft_8k_ms": null,
+      "peak_gib": 9.34,
+      "notes": "ssd-prefix-spec.patch: SSD prefix cache saves/restores DFlash2 context ring + kernel fingerprint; spec cache reuse min 91.4%, restore 31-36 ms, 8/8 identical to in-memory, 26/26 idcheck vs v009",
+      "source": "ship/results/pcache_spec.json"
+    },
+    {
+      "stage": "v011",
+      "commit_or_tree": "128c17f03cb27bb12ca1537c0b4868a7ba6a5b7f",
+      "ruler": "ship eval",
+      "scalar": null,
+      "tok_s_2k": null,
+      "tok_s_8k": null,
+      "ttft_2k_ms": null,
+      "ttft_8k_ms": null,
+      "peak_gib": 10.49,
+      "notes": "prefill-ckpt.patch: off-grid checkpoint at end of each prompt prefill (keeps 2 newest); drop-reasoning agent TTFT median 5.06->1.76 s, max 7.14->2.24 s, reuse 76.3%->92.8%; 26/26 idcheck vs v010",
+      "source": "ship/results/agent_probe_v011.json"
+    },
+    {
+      "stage": "v012",
+      "commit_or_tree": "0ebd9f892f1ac81be8763a37b1a3d67e714576e7",
+      "ruler": "ship eval",
+      "scalar": null,
+      "tok_s_2k": null,
+      "tok_s_8k": null,
+      "ttft_2k_ms": null,
+      "ttft_8k_ms": null,
+      "peak_gib": null,
+      "notes": "tool-name-mask.patch + drafter-penalty.patch: O(1) precomputed non-strict tool parameter-name grammar classes (0.4 s->~1 ms, constrained tool decode 79.1-88.2 -> 113.3-116.2 tok/s) + DFlash2 selector penalty; 50/50 probe replies identical, 26/26 idcheck vs v011",
+      "source": "ship/results/tool_probe_v012.json"
+    },
+    {
+      "stage": "v013",
+      "commit_or_tree": "4f199bd509ec5cc88853ef6d5d51e5ecc4d406d3",
+      "ruler": "ship eval",
+      "scalar": null,
+      "tok_s_2k": null,
+      "tok_s_8k": null,
+      "ttft_2k_ms": null,
+      "ttft_8k_ms": null,
+      "peak_gib": null,
+      "notes": "tool-calls.patch (server-only): normalize capitalized boolean args (16->0 string booleans), forward strict in /v1/messages, strip strict from prompt JSON (strict+auto skips 3/6->1/6); 26/26 idcheck vs v012",
+      "source": "ship/results/toolfix_v013.json"
+    },
+    {
+      "stage": "v014 (shipped v1)",
+      "commit_or_tree": "4215cbe6bbb8d00aa0530120f3c6781fa26ff6c2",
+      "ruler": "ship eval",
+      "scalar": null,
+      "tok_s_2k": null,
+      "tok_s_8k": null,
+      "ttft_2k_ms": null,
+      "ttft_8k_ms": null,
+      "peak_gib": 9.19,
+      "notes": "keep-alive.patch (timeout_keep_alive=600) + launcher THINK_BUDGET=8192 + CAP=65536; engine sources identical to v012/v013, 26/26 idcheck vs v013",
+      "source": "bin/subsecond-m4-v1"
+    },
+    {
+      "stage": "Queue 5 / 5b conclusion",
+      "commit_or_tree": "not promoted (attic)",
+      "ruler": "qgates_v2 (replay)",
+      "scalar": 2.8674,
+      "decode_v2": 3.4798,
+      "prefill_speedup": 2.3627,
+      "tok_s_2k": 88.17,
+      "tok_s_8k": 87.28,
+      "free_tok_s_2k": 93.85,
+      "free_tok_s_8k": 89.99,
+      "ttft_2k_ms": 2440.0,
+      "ttft_8k_ms": 9566.3,
+      "peak_gib": 9.2,
+      "notes": "PLE I/O tuning (ng_io_q5: <=0.02% delta, 98.6% page-cache resident) REJECT; q5a (pr10b + attn_rows f32 K/V tiles) REJECT 2.8649 (+0.37% vs same-session ctl 2.8544, bar 2.8943); q5b (+ non-isomorphic mm.up on mm2 for M>=5) REJECT 2.8674 (+0.47% vs ctl 2.8539, below bar and failed Q5_greedy 4g_ex=5>4). v014 remains shipped v1.",
+      "source": "qledger_v2/verdicts.jsonl"
+    }
+  ],
+  "benchmarks": {
+    "humaneval_plus": {
+      "tasks": 164,
+      "thinking_on_v014": {
+        "pass": 151,
+        "total": 164,
+        "pass_pct": 92.07,
+        "wilson95_pct": [86.91, 95.31],
+        "base_humaneval_pass": 160,
+        "base_humaneval_pct": 97.56,
+        "decode_tok_s": 118.15,
+        "tok_per_round": 4.261,
+        "median_ttft_ms": 337,
+        "total_tokens": 160577,
+        "total_rounds": 37688,
+        "mean_think_tokens": 380.1,
+        "mean_answer_tokens": 598.0,
+        "max_new": 8192,
+        "hit_token_cap": 2,
+        "unclosed_think": 2,
+        "peak_gib": 9.19,
+        "pageouts": 30,
+        "speed_unreliable": false,
+        "cap_extend_16k": {
+          "rerun_tasks": 2,
+          "still_capped": 1,
+          "pass": 151,
+          "pass_pct": 92.07,
+          "base_humaneval_pass": 160
+        },
+        "sources": [
+          "ship/results/he_v014_think.eval.json",
+          "ship/results/he_v014_think.stats.json",
+          "ship/results/he_ext_v014_think.eval.json",
+          "ship/results/ext_he_v014_think.stats.json"
+        ]
+      },
+      "thinking_off_v008_v009": {
+        "pass": 148,
+        "total": 164,
+        "pass_pct": 90.24,
+        "base_humaneval_pass": 156,
+        "base_humaneval_pct": 95.12,
+        "v009_decode_tok_s": 144.51,
+        "v009_tok_per_round": 5.97,
+        "v009_median_ttft_ms": 334,
+        "v008_decode_tok_s": 144.0,
+        "v008_tok_per_round": 5.96,
+        "v008_median_ttft_ms": 337,
+        "total_tokens": 54563,
+        "hit_token_cap": 2,
+        "pageouts": 0,
+        "notes": "v008 and v009 produce 164/164 token-identical replies; HumanEval/32 fails even evalplus reference (163/164)",
+        "sources": [
+          "ship/results/he_summary.json",
+          "ship/results/he_v008.stats.json",
+          "ship/results/he_v009.stats.json"
+        ]
+      },
+      "qwen_sampling_32k_3seeds": {
+        "pass_per_seed": [152, 150, 150],
+        "total": 164,
+        "pass_pct_per_seed": [92.68, 91.46, 91.46],
+        "pass_pct_mean": 91.87,
+        "base_humaneval_pass_per_seed": [161, 161, 159],
+        "base_humaneval_pct_mean": 97.76,
+        "temp": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "seeds": [0, 1, 2],
+        "think_budget": 32768,
+        "max_new": 36864,
+        "forced": 0,
+        "hit_cap": 0,
+        "mean_think_tokens_per_seed": [593.0, 548.2, 675.4],
+        "decode_tok_s_per_seed": [109.24, 111.16, 108.32],
+        "notes": "Qwen model card thinking-mode sampling; the card text lists no HumanEval score. Run 2026-12-13 via ship/cmp_run.py.",
+        "sources": [
+          "ship/results/he_qwen_t32k_s0.eval.json",
+          "ship/results/he_qwen_t32k_s1.eval.json",
+          "ship/results/he_qwen_t32k_s2.eval.json",
+          "ship/CMP_QUEUE.md"
+        ]
+      }
+    },
+    "gpqa_diamond": {
+      "questions": 198,
+      "thinking_on": true,
+      "v014_8k_cap": {
+        "correct": 143,
+        "total": 198,
+        "accuracy_pct": 72.22,
+        "wilson95_pct": [65.61, 77.99],
+        "hit_cap": 35,
+        "unparseable": 35,
+        "decode_tok_s": 94.89,
+        "tok_per_round": 2.941,
+        "median_ttft_ms": 401,
+        "mean_think_tokens": 2370.9,
+        "mean_answer_tokens": 161.1,
+        "peak_gib": 9.42,
+        "pageouts": 54,
+        "sources": [
+          "ship/results/gpqa_v014_think.eval.json",
+          "ship/results/gpqa_v014_think.stats.json"
+        ]
+      },
+      "v014_16k_cap_extend": {
+        "correct": 150,
+        "total": 198,
+        "accuracy_pct": 75.76,
+        "wilson95_pct": [69.33, 81.20],
+        "rerun": 35,
+        "still_capped": 27,
+        "unparseable": 27,
+        "merged_decode_tok_s": 98.02,
+        "peak_gib": 9.42,
+        "rerun_pageouts": 5,
+        "sources": [
+          "ship/results/gpqa_ext_v014_think.eval.json",
+          "ship/results/ext_gpqa_v014_think.stats.json",
+          "ship/results/gpqa_ext_v014_think.jsonl"
+        ]
+      },
+      "v014_8k_force_close": {
+        "correct": 162,
+        "total": 198,
+        "accuracy_pct": 81.82,
+        "wilson95_pct": [75.86, 86.57],
+        "think_budget": 8192,
+        "max_new": 9216,
+        "forced": 35,
+        "ok_after_force": 19,
+        "hit_cap": 0,
+        "unparseable": 0,
+        "merged_decode_tok_s": 93.19,
+        "merged_tok_per_round": 2.941,
+        "merged_median_ttft_ms": 401.9,
+        "peak_gib": 9.43,
+        "rerun_pageouts": 32,
+        "notes": "Applies bin/subsecond-m4-v1 default THINK_BUDGET=8192 by feeding '\\n\\n</think>\\n\\n' when thinking hits 8192 tokens",
+        "sources": [
+          "ship/results/gpqa_fc_v014_think.eval.json",
+          "ship/results/gpqa_fc_v014_think.rerun.stats.json",
+          "ship/results/gpqa_fc_v014_think.jsonl"
+        ]
+      },
+      "v014_qwen_sampling_32k": {
+        "correct": 170,
+        "total": 198,
+        "accuracy_pct": 85.86,
+        "wilson95_pct": [80.3, 90.0],
+        "temp": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "seed": 0,
+        "think_budget": 32768,
+        "max_new": 36864,
+        "forced": 15,
+        "ok_after_force": 4,
+        "hit_cap": 0,
+        "unparseable": 0,
+        "mean_think_tokens": 5030.0,
+        "decode_tok_s": 86.29,
+        "median_ttft_ms": 397,
+        "model_card_reference_pct": 86.9,
+        "model_card_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+        "notes": "Qwen model card thinking-mode sampling (presence/repetition penalty off); budget 32768 with force-close instead of the card's suggested 262144; one seed. Card value 86.9 lies inside the 95% interval. Run 2026-12-12/13 via ship/cmp_run.py.",
+        "sources": [
+          "ship/results/gpqa_qwen_t32k_s0.eval.json",
+          "ship/results/gpqa_qwen_t32k_s0.stats.json",
+          "ship/results/gpqa_qwen_t32k_s0.jsonl",
+          "ship/CMP_QUEUE.md"
+        ]
+      },
+      "v014_greedy_32k_force_close": {
+        "correct": 165,
+        "total": 198,
+        "accuracy_pct": 83.33,
+        "wilson95_pct": [77.5, 87.9],
+        "think_budget": 32768,
+        "max_new": 36864,
+        "forced": 20,
+        "ok_after_force": 9,
+        "hit_cap": 0,
+        "unparseable": 0,
+        "mean_think_tokens": 5472.7,
+        "decode_tok_s": 99.74,
+        "median_ttft_ms": 397,
+        "pageouts": 29,
+        "notes": "Greedy, same budget as v014_qwen_sampling_32k. Per question vs the sampled run: 12 right only with sampling, 7 right only with greedy.",
+        "sources": [
+          "ship/results/gpqa_greedy_t32k.eval.json",
+          "ship/results/gpqa_greedy_t32k.stats.json",
+          "ship/results/gpqa_greedy_t32k.jsonl"
+        ]
+      }
+    },
+    "terminal_bench_2_1": {
+      "slice": "tb21-expanded-30",
+      "tasks": 30,
+      "timeout_s": 300,
+      "harness": "pi 1.7.0, thinking low",
+      "qwen4_v013": {
+        "passed": 19,
+        "total": 30,
+        "pass_rate_pct": 63.33,
+        "timeouts": 5,
+        "timeouts_note": "1 timed-out task (cancel-async-tasks) still passed",
+        "ungraded": 0,
+        "total_wall_s": 4146.19,
+        "server_decode_tok_s": 83.8,
+        "pi_median_llm_tok_s": 74.77,
+        "server_ttft_median_s": 0.4,
+        "server_ttft_p90_s": 2.12,
+        "prefix_cache_reuse_pct": 90.4,
+        "turns": 253,
+        "tool_calls": 247,
+        "tool_errors": 22,
+        "turns_with_tool_markup_in_text": 0,
+        "median_output_tokens": 8491,
+        "transient_connection_errors": 8,
+        "sources": [
+          "ship/results/tb21_v013/compare_inkling.json",
+          "ship/results/tb21_v013/run.json",
+          "ship/results/tb21_v013/server.log"
+        ]
+      },
+      "inkling_2_mini": {
+        "model": "inkling-2-mini-mtplx-optimized-quality",
+        "passed": 13,
+        "total": 30,
+        "pass_rate_pct": 43.33,
+        "timeouts": 13,
+        "ungraded": 0,
+        "total_wall_s": 5439.84,
+        "server_decode_tok_s": 43.4,
+        "server_ttft_median_s": 0.86,
+        "server_ttft_p90_s": 3.19,
+        "prefix_cache_reuse_pct": 93.13,
+        "turns": 316,
+        "tool_calls": 300,
+        "tool_errors": 22,
+        "turns_with_tool_markup_in_text": 0,
+        "median_output_tokens": 4972,
+        "notes": "Ran behind proxy_v2 with 2500-token ThinkingGuard; paired vs Qwen4 v013: 12 both, 7 Qwen4-only, 1 Inkling-only (sign test p=0.07)",
+        "source": "ship/results/tb21_v013/compare_inkling.json"
+      },
+      "v014_5task_cap_rerun": {
+        "tasks_rerun": 5,
+        "task_ids": [
+          "feal-differential-cryptanalysis",
+          "circuit-fibsqrt",
+          "feal-linear-cryptanalysis",
+          "regex-chess",
+          "write-compressor"
+        ],
+        "passed": 0,
+        "timeouts": 5,
+        "connection_errors": 0,
+        "output_cap_terminations": 0,
+        "tool_calls_total": 36,
+        "tool_calls_per_task_range": "4-14 (up from 0-2 in v013)",
+        "server_decode_tok_s": 84.83,
+        "notes": "Reran only the 5 tasks that died on the 16,384-token output cap in v013; THINK_BUDGET=8192 prevented cap death and keep-alive=600 eliminated connection errors, but all 5 timed out at 300 s. Full 30-task slice not rerun on v014.",
+        "sources": [
+          "ship/results/tb21_v014_cap/run.json",
+          "ship/results/tb21_v014_cap/server.log",
+          "ledger/notes.md"
+        ]
+      }
+    },
+    "long_context_256k": {
+      "version": "v014",
+      "cap": 262144,
+      "single_needle_32k_to_240k": {
+        "passed": 15,
+        "total": 15,
+        "lengths": [32768, 65536, 131072, 196608, 245760],
+        "depths": [0.1, 0.5, 0.9],
+        "thinking": false,
+        "cold_prefill_tok_s": "789-842 (32K: 39.0-39.1 s, 64K: ~75 s, 128K: 166.7-172.9 s, 192K: ~231 s, 240K: ~297 s)",
+        "peak_gib_range": "16.19-17.92",
+        "max_pageouts_per_request": 73,
+        "source": "ship/ctxlimit/score.json"
+      },
+      "suite2_multi_hop_think": {
+        "multi_needle_prompts": "3/3 (64K, 128K, 240K; 4 codes each = 12/12 needles retrieved)",
+        "multi_hop_prompts": "3/3 (64K, 128K, 240K; 0 decoys picked)",
+        "thinking_on_128k": "4/4 (1 multi-hop + 3 needles at 10%/50%/90% depth; thoughts 76-333 tokens, all closed)",
+        "peak_gib_range": "16.48-17.99",
+        "max_pageouts_per_request": 139,
+        "source": "ship/ctxlimit/suite2/score.json"
+      },
+      "memory_accounting": {
+        "cap_65536": {
+          "state_buffers_gib": 9.7,
+          "warmup_footprint_gib": 9.97,
+          "peak_60k_prompt_gib": 10.73,
+          "peak_60k_decode_tok_s": 94.7,
+          "peak_60k_ttft_ms": 72578.0,
+          "pageouts": 0,
+          "source": "ship/results/cap64.json"
+        },
+        "cap_262144": {
+          "state_buffers_gib": 15.4,
+          "warmup_footprint_gib": 15.7,
+          "peak_240k_gib": 17.99,
+          "mapped_weights_gb": 21.7,
+          "sources": [
+            "ship/ctxlimit/run.out",
+            "ship/ctxlimit/suite2/score.json",
+            "ledger/notes.md"
+          ]
+        }
+      }
+    },
+    "tool_calling": {
+      "version": "v013 (engine/server tool stack identical in v014 except keep-alive=600)",
+      "probe_50_requests": {
+        "malformed_tool_calls": 0,
+        "pageouts": 0,
+        "decode_tok_s": {
+          "chat_plain": 127.7,
+          "chat_tools_auto": 120.2,
+          "chat_tools_required": 116.2,
+          "chat_tools_strict_auto": 116.7,
+          "chat_json_schema": 83.6,
+          "chat_logprobs": 116.0,
+          "chat_freq_penalty": 69.2,
+          "messages_plain": 128.3,
+          "messages_tools_auto": 119.0,
+          "messages_tools_any": 115.2,
+          "messages_tool_named": 113.3
+        },
+        "strict_auto_skips": "1/6 (improved from 3/6 in v012)",
+        "source": "ship/results/tool_probe_v013.json"
+      },
+      "boolean_arg_normalization_50_calls": {
+        "valid": 43,
+        "exact": 42,
+        "bool_as_string": 0,
+        "notes": "bool_as_string reduced from 16/16 search_code calls on v012 to 0 on v013",
+        "source": "ship/results/toolfix_v013.json"
+      }
+    },
+    "soak_test": {
+      "version": "v008 (cap=32768, 1 slot, SSD cache 12 GB budget)",
+      "duration_min": 30.1,
+      "requests": 220,
+      "crashes": 0,
+      "server_exit_code": 0,
+      "log_assertions": 0,
+      "pageouts": 0,
+      "canary_runs": 21,
+      "canary_mismatches": 0,
+      "mem_after_start_gib": 9.04,
+      "mem_max_gib": 9.57,
+      "pcache_dir_gb_at_end": 11.37,
+      "source": "ship/results/soak.json"
+    }
+  },
+  "head_to_head": {
+    "magnitude_nvfp4_vs_q003": {
+      "date": "2026-12-09",
+      "opponent": "magnitude-engine (magnitudedev/magnitude @ 328b2962a82b) + Qwen4-35B-A3B-GGUF@6205f4e NVFP4 + DFlash2-BF16",
+      "ours_version": "q003",
+      "decode_spec_tok_s": {
+        "2k_geomean": {"ours": 66.6, "mag_tuned": 61.7, "mag_stock": 58.5},
+        "8k_geomean": {"ours": 72.3, "mag_tuned": 69.9, "mag_stock": 61.3},
+        "32k": {"ours": 65.2, "mag_tuned": 55.0, "mag_stock": 52.2}
+      },
+      "decode_plain_tok_s": {"ours": 39.0, "mag_tuned": 50.5},
+      "ttft_ms": {
+        "2k_geomean": {"ours": 2961, "mag_tuned": 3669, "mag_stock": 3883},
+        "8k_geomean": {"ours": 12171, "mag_tuned": 9086, "mag_stock": 9657},
+        "32k": {"ours": 48504, "mag_tuned": 48202, "mag_stock": 53364}
+      },
+      "peak_phys_footprint_gb": {
+        "ours": "6.8-7.3 GB (+21.7 GB mmap weights)",
+        "mag_spec_tuned": "26.2-26.5 GB"
+      },
+      "source": "h2h/RESULTS.md"
+    },
+    "nanoattention_nano_m1_vs_v009": {
+      "date": "2026-12-10",
+      "opponent": "nanoattention 0.3.77 @ 6e5db4a (Zig 0.17.0, m1_max_dflash_knobs.json) + mlx-community/Qwen4-35B-A3B-4bit + Dflash2",
+      "ours_version": "v009",
+      "decode_spec_7prompt_geomean_tok_s": {"ours": 94.5, "nano_m1": 105.1, "diff_pct": 11.2},
+      "decode_plain_6prompt_tok_s": {"ours": 50.5, "nano_m1": 78.6, "diff_pct": 55.6},
+      "spec_equals_plain_256tok": {"ours": "6/6 identical", "nano_m1": "4/6 (2 diverge at token 226 and 246)"},
+      "humaneval_plus": {
+        "ours": {"pass": 148, "total": 164, "pct": 90.2, "decode_tok_s": 144.5, "tok_per_round": 5.97, "median_ttft_ms": 334, "pageouts": 0},
+        "nano_m1": {"pass": 146, "total": 164, "pct": 89.0, "decode_tok_s": 166.6, "tok_per_round": 5.43, "median_ttft_ms": 282, "pageouts": 143}
+      },
+      "peak_phys_footprint_gib": {"ours": 9.6, "nano_m1": 21.6},
+      "speed_run_pageouts": {"ours": 0, "nano_m1": 9},
+      "sources": ["h2h/RESULTS.md", "ship/results/he_nano-m1.stats.json", "ship/results/he_v009.stats.json"]
+    }
+  },
+  "caveats": [
+    {
+      "topic": "Memory accounting (mmap vs ri_phys_footprint)",
+      "detail": "macOS RUSAGE_INFO_V4 ri_phys_footprint does not count file-backed mmap pages (~21.7 GB weight pack in DankAttn). Thus 9.2-10.7 GiB (32K-64K cap) and 18.0 GiB (256K cap) measure state buffers + runtime allocations + W8D repack buffers; total memory with mapped weights is ~30-31 GiB at 32K-64K and ~39.7 GiB at 256K. Not directly like-for-like against engines that hold weights in anonymous/wired process allocations (Magnitude 26.2-26.5 GB, nanoattention 21.6 GiB).",
+      "sources": ["h2h/RESULTS.md", "ship/common.py", "ledger/notes.md"]
+    },
+    {
+      "topic": "Terminal-Bench 2.1 v013 vs v014 scope",
+      "detail": "The full 30-task tb21-expanded-30 benchmark (19/30 @ 83.8 tok/s vs Inkling 2 Mini 13/30 @ 43.4 tok/s) ran on v013, not v014. On v014, only the 5 tasks that hit the 16,384-token output cap in v013 were rerun (0/5 pass; all 5 hit the 300 s wall timeout, though connection errors dropped 8->0 and tool calls rose from 0-2 to 4-14). Also Inkling ran behind proxy_v2 with a 2500-token ThinkingGuard while Qwen4 ran directly against the server.",
+      "sources": ["ship/results/tb21_v013/compare_inkling.json", "ship/results/tb21_v014_cap/run.json", "ledger/notes.md"]
+    },
+    {
+      "topic": "Decode-vs-prefill rounding drift",
+      "detail": "Across every build (v000 through v014, even with PF_FAST=0 or prefill matrix kernels off), decode kernels and prefill kernels round slightly differently (median chosen-token |Δlogprob| 0.005-0.048). Thus an uninterrupted continuation or off-grid prompt-end checkpoint matches in-memory/SSD reuse bit-for-bit, but differs from a cold full-prompt prefill when greedy tokens hit near-ties (1-4/6 identical over 24 tokens). Speculative and plain greedy decode are bit-identical (8/8 turns, 6/6 gate prompts).",
+      "sources": ["ship/REPORT.md", "ship/results/drift.json", "ship/results/ckpt_check.json"]
+    },
+    {
+      "topic": "nanoattention nano-m1 trade-offs",
+      "detail": "On identical prompts/packs, nanoattention (nano-m1 knobs) is +56% faster at plain decode (78.6 vs 50.5 tok/s), +11% faster at speculative decode (105.1 vs 94.5 tok/s geomean on 7 speed prompts), and +15% faster on HumanEval+ (166.6 vs 144.5 tok/s). However, nano-m1 failed exactness on 2/6 prompts (spec != plain at tokens 226 and 246 vs our 6/6 exact), scored slightly lower on HumanEval+ (146/164 vs 148/164), and triggered 9 pageouts on speed runs and 143 pageouts on HumanEval+ (vs 0/0 on ours).",
+      "sources": ["h2h/RESULTS.md", "h2h/raw/nano_plain_check.json", "ship/results/he_nano-m1.stats.json"]
+    }
+  ]
+}

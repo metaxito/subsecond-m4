@@ -1,0 +1,1344 @@
+#define DANKATTN_MTL4_IMPL
+#include "model.h"
+#include "core/runtime.h"
+#include "mm_args.h"
+#include "ngram.h"
+#include <cmath>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <chrono>
+
+namespace qwen {
+
+using dankattn::jload;
+using dankattn::new_sample_buffer;
+
+struct Args4 { uint32_t N, K, M, ksplit, wstride, sstride, xstride, ystride, yfstride; };
+struct HcArgs { uint32_t M, H, HC, inject, Nd, R, topk; };
+struct MidArgs { uint32_t M, split, N, R, HC, combine; };
+struct MixArgs { uint32_t M, split, H, HC; };
+struct EmbArgs { uint32_t M, H, HC; };
+struct ArgArgs { uint32_t M, split, N; };
+struct RouteArgs { uint32_t M, split, N, E, I, topk; };
+struct PlanArgs { uint32_t M, topk, E; };
+struct ActArgs { uint32_t M, split, N, I; };
+struct CombArgs { uint32_t M, split, H, topk, ssplit; };
+struct AttnArgs { uint32_t M, split, N, nh, nkv, hd, inh, ihd, rot, p0, ratio, cap, budget, row0 = 0, kv8 = 0; };
+struct PleArgs { uint32_t M, split, N, H, HC, par, hist, dil, ksz, mode; };
+
+constexpr size_t PROF_OPS = dankattn::Rec::PROF_OPS;
+
+struct Rec : dankattn::Rec {
+  Rec() {
+    conc = false;
+    static const std::string skip = getenv("DANKATTN_SKIP") ? "," + std::string(getenv("DANKATTN_SKIP")) + "," : "";
+    skip_csv = &skip;
+  }
+};
+
+// Slices per output fragment (simdgroups splitting K) for >= ~1024 simdgroups in flight,
+// as threadgroup simdgroups x threadgroup splits. Fixed per tensor, never by M.
+// Slices per output fragment (simdgroups splitting K) for >= ~1024 simdgroups in flight,
+// as threadgroup simdgroups (<= 8, reduced in threadgroup memory) x threadgroup splits
+// (reduced through atomics). Fixed per tensor, never by M.
+// Measured splits for the dense decode shapes (bench/mmchain SWEEP, 2026-11-14, M5 Ultra, cold weights,
+// scored M1 + 2 M4 + M8): fewer simdgroups per threadgroup and more threadgroup splits beat the
+// generic pick, because the threadgroup-level reduce (a barrier on the slowest simdgroup) costs more
+// than the atomic last-arrival join. {N, K, gs, sgs, ksplit, grouped}; DANKATTN_SPLIT_TAB=0 restores the generic pick.
+static const uint32_t split_tab[][6] = {
+    {352, 10240, 128, 4, 10, 0},   // hc down: 13.4/15.2/17.6 -> 11.9/13.7/16.1 us at 1/4/8 rows
+    {10240, 320, 64, 1, 1, 0},     // hc up: 9.8/9.9/10.0 -> 9.2/9.2/9.3
+    {1824, 2560, 128, 1, 10, 0},   // moe.in: 12.0/13.3/15.0 -> 9.4/11.2/14.1
+    {2560, 6144, 128, 1, 8, 0},    // attention / GDN out: 27.2/28.4/29.8 -> 19.9/21.5/23.7
+    {16480, 2560, 128, 1, 5, 0},   // GDN in: 54.8/55.1/55.4 -> 45.8/47.4/49.8
+    {13952, 2560, 128, 2, 1, 0},   // attention in: 41.1/41.4/41.7 -> 38.3/38.5/38.9
+    {248320, 2560, 128, 5, 1, 0},  // lm_head: 586/587/595 -> 566/569/576
+    {2560, 2560, 128, 1, 10, 0},   // MTP fc: 13.9/15.3/13.4 -> 10.9/12.7/11.9
+    {320, 10240, 128, 4, 10, 0},   // mixer down: 13.2/14.9/11.9 -> 11.9/13.6/10.6
+    {2560, 640, 64, 1, 1, 1},      // routed expert down (10 / 36 / 65 experts): 15.4/49.4/79.0 -> 16.1/44.1/75.0
+    // Qwen4-35B-A3B (H=2048, R=256, I=512; swept M1 + 2*M4 + M8 on M5 Ultra, cold weights)
+    {288, 8192, 128, 4, 16, 0},    // hc down: 10.2/12.4/15.1 us
+    {8192, 256, 64, 2, 1, 0},      // hc up: 6.7/6.7/6.8 us
+    {12352, 2048, 128, 2, 1, 0},   // GDN in: 28.3/28.2/28.5 us
+    {9856, 2048, 128, 2, 1, 0},    // attention in: 24.6/24.6/24.8 us
+    {2048, 4096, 128, 1, 16, 0},   // attention / GDN out: 12.9/15.1/18.9 us
+    {1312, 2048, 128, 1, 16, 0},   // moe.in: 7.7/10.0/13.5 us
+    {2048, 512, 128, 4, 1, 0},     // moe.sdown: 7.6/7.5/7.6 us
+    {256, 8192, 128, 4, 16, 0},    // mixer down: 10.2/12.6/15.5 us
+    {2048, 2048, 128, 1, 8, 0},    // MTP fc: 9.6/11.0/13.4 us
+    {248320, 2048, 128, 4, 1, 0},  // lm_head: 457/462/468 us
+    {2048, 512, 64, 1, 1, 1},      // routed expert down: M4 1.076->0.898ms, M8 1.515->1.249ms
+};
+
+// Base / Pro Apple Silicon (!big_gpu, 10-20 GPU cores): prefer sgs=1/ksplit=1 (zero threadgroup
+// barriers & zero atomics) once N/32 >= ~128, and modest ksplit=4 on narrow N shapes.
+static const uint32_t split_tab_small[][6] = {
+    {288, 8192, 128, 4, 8, 0},     // hc down
+    {8192, 256, 64, 1, 1, 0},      // hc up
+    {12352, 2048, 128, 4, 2, 0},   // GDN in
+    {9856, 2048, 128, 4, 1, 0},    // attention in
+    {2048, 4096, 128, 1, 8, 0},    // attention / GDN out
+    {1312, 2048, 128, 1, 8, 0},    // moe.in
+    {2048, 512, 128, 2, 1, 0},     // moe.sdown
+    {256, 8192, 128, 4, 4, 0},     // mixer down
+    {2048, 2048, 128, 1, 4, 0},    // MTP fc
+    {2560, 2048, 64, 4, 1, 0},     // DFlash2 attention qkv (W4; 4 simdgroups measured faster than 8, DPROF)
+    {2048, 2048, 64, 4, 1, 0},     // DFlash2 attention o
+    {2048, 6144, 64, 4, 3, 0},     // DFlash2 mlp down
+    {248320, 2048, 128, 1, 1, 0},  // lm_head
+    {1024, 2048, 64, 1, 1, 1},     // routed expert gate|up
+    {2048, 512, 64, 1, 1, 1},      // routed expert down
+};
+
+static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool big_gpu, uint32_t& sgs, uint32_t& ksplit) {
+  const uint32_t G = K / gs, nf = N / 32 * slots;
+  static const bool tab = !(getenv("DANKATTN_SPLIT_TAB") && atoi(getenv("DANKATTN_SPLIT_TAB")) == 0);
+  // sweep aid: DANKATTN_SPLIT_OVR="N:K:sgs:ksplit[:grouped][,...]" (grouped defaults to 0)
+  if (const char* o = getenv("DANKATTN_SPLIT_OVR")) {
+    for (const char* p = o; p && *p;) {
+      unsigned n, k, s, x, g = 0;
+      const int got = sscanf(p, "%u:%u:%u:%u:%u", &n, &k, &s, &x, &g);
+      if (got >= 4 && n == N && k == K && (g != 0) == (slots > 1) && G % (s * x) == 0) { sgs = s; ksplit = x; return; }
+      p = strchr(p, ',');
+      if (p) p++;
+    }
+  }
+  if (tab && !big_gpu)
+    for (auto& r : split_tab_small)
+      if (r[0] == N && r[1] == K && r[2] == gs && (r[5] != 0) == (slots > 1) && G % (r[3] * r[4]) == 0) { sgs = r[3]; ksplit = r[4]; return; }
+  if (tab)
+    for (auto& r : split_tab)
+      if (r[0] == N && r[1] == K && r[2] == gs && (r[5] != 0) == (slots > 1) && G % (r[3] * r[4]) == 0) { sgs = r[3]; ksplit = r[4]; return; }
+  uint32_t s_tot = G;
+  for (uint32_t s = 1; s <= G; s++)
+    if (G % s == 0 && nf * s >= 1024) { s_tot = s; break; }
+  for (;;) {
+    sgs = 1;
+    for (uint32_t c = 8; c >= 2; c--)
+      if (s_tot % c == 0) { sgs = c; break; }
+    ksplit = s_tot / sgs;
+    if (ksplit <= 16) break;
+    uint32_t nx = 1;  // the cross-threadgroup reduce holds <= 16 partials
+    for (uint32_t s = s_tot - 1; s >= 1; s--)
+      if (G % s == 0) { nx = s; break; }
+    s_tot = nx;
+  }
+}
+
+// W8D (Apple9 dense W8): the pack stores each weight block (32 lanes x 32 B per 32x32 tile) in the matmul2d
+// right-operand layout of M5; the Apple9 kernels shuffled every byte to the lane that feeds it to an 8x8
+// simdgroup_matrix. w8d_repack lays the same bytes out that way once, at load: word (hh, g) of lane l holds the
+// bytes {w0[2g], w0[2g+1], w1[2g], w1[2g+1]} that lane's tiles use, so the kernels read them straight
+// (kernels/mm2.metal W8D_ON). Bit-identical operands. mm_sm (an FMA matvec) still reads the pack's layout:
+// g_w8d_orig maps a repacked buffer back to its pack buffer. Cache: models built with `share` reuse the buffers.
+static id<MTLComputePipelineState> g_mm_sm2[2][3];  // mm_sm, two rows per threadgroup (M >= 4)
+static std::map<std::pair<const void*, size_t>, id<MTLBuffer>> g_w8d_cache;
+static std::map<const void*, std::pair<id<MTLBuffer>, size_t>> g_w8d_orig;
+
+static void w8d_repack_blocks(const uint32_t* src, uint32_t* dst, size_t b0, size_t b1) {
+  uint8_t sl[32][4], shf[32];
+  for (uint32_t l = 0; l < 32; l++) {
+    const uint32_t m0 = ((l >> 1) & 3u) + 4u * (l >> 4), n_m4 = 2u * (l & 1u) + 4u * ((l >> 3) & 1u), k_b0 = (m0 >> 2) & 1u;
+    const uint32_t n0_bits = ((n_m4 & 3u) << 1) | ((n_m4 >> 2) << 4);
+    const uint32_t n1_bits = (((n_m4 + 1u) & 3u) << 1) | (((n_m4 + 1u) >> 2) << 4);
+    sl[l][0] = n0_bits | k_b0;         // w0, even column
+    sl[l][1] = n1_bits | k_b0;         // w0, odd column
+    sl[l][2] = (n0_bits | k_b0) | 8u;  // w1, even column
+    sl[l][3] = (n1_bits | k_b0) | 8u;  // w1, odd column
+    shf[l] = uint8_t((m0 & 3u) * 8u);
+  }
+  for (size_t b = b0; b < b1; b++) {
+    const uint32_t* s = src + b * 256;
+    uint32_t* d = dst + b * 256;
+    for (uint32_t l = 0; l < 32; l++)
+      for (uint32_t hg = 0; hg < 8; hg++)
+        d[l * 8 + hg] = ((s[sl[l][0] * 8 + hg] >> shf[l]) & 255u) | (((s[sl[l][1] * 8 + hg] >> shf[l]) & 255u) << 8) |
+                        (((s[sl[l][2] * 8 + hg] >> shf[l]) & 255u) << 16) | (((s[sl[l][3] * 8 + hg] >> shf[l]) & 255u) << 24);
+  }
+}
+
+static void w8d_repack(Lin& l, mtl::Ctx& C) {
+  if (l.bits != 8 || l.experts > 1 || (l.N % 32) || (l.K % 32)) return;
+  const auto key = std::make_pair((const void*)(__bridge const void*)l.w, l.woff);
+  auto it = g_w8d_cache.find(key);
+  if (it == g_w8d_cache.end()) {
+    const size_t bytes = size_t(l.N) * l.K, blocks = bytes / 1024;
+    id<MTLBuffer> nb = C.buf(bytes);
+    const uint32_t* src = (const uint32_t*)((const char*)[l.w contents] + l.woff);
+    uint32_t* dst = (uint32_t*)[nb contents];
+    const size_t nchunk = std::min<size_t>(blocks, 32);
+    dispatch_apply(nchunk, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
+      w8d_repack_blocks(src, dst, blocks * c / nchunk, blocks * (c + 1) / nchunk);
+    });
+    g_w8d_orig[(__bridge const void*)nb] = {l.w, l.woff};
+    it = g_w8d_cache.emplace(key, nb).first;
+  }
+  l.w = it->second;
+  l.woff = 0;
+}
+
+Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share) : dir(pack_dir), cap(capacity) {
+  if (share) C = share->C;
+  C.made.clear();
+  const bool want_mtl4 = dankattn::env_b("DANKATTN_MTL4", true);
+  if (!share && want_mtl4) {
+    mtl4 = new dankattn::Mtl4Runtime();
+    mtl4->init(C.dev);
+  } else if (share && share->mtl4 && share->mtl4->enabled) {
+    mtl4 = share->mtl4;
+  }
+  const bool want_state_rs = getenv("DANKATTN_RESIDENCY_STATE") &&
+                             (!getenv("DANKATTN_RESIDENCY_MS") || atoll(getenv("DANKATTN_RESIDENCY_MS")) > 0);
+  C.track = want_state_rs || (mtl4 && mtl4->enabled);
+  NSDictionary* man = jload(dir + "/manifest.json");
+  NSDictionary* cfg = man[@"config"];
+  H = [cfg[@"hidden_size"] unsignedIntValue];
+  HC = [cfg[@"hc_count"] unsignedIntValue];
+  R = [cfg[@"hc_lowrank"] unsignedIntValue];
+  nL = [cfg[@"num_hidden_layers"] unsignedIntValue];
+  vocab = [cfg[@"vocab_size"] unsignedIntValue];
+  E = [cfg[@"num_experts"] unsignedIntValue];
+  topk = [cfg[@"num_experts_per_tok"] unsignedIntValue];
+  I = [cfg[@"moe_intermediate_size"] unsignedIntValue];
+  id eosv = cfg[@"eos_token_id"];
+  eos = [eosv isKindOfClass:[NSArray class]] ? [eosv[0] unsignedIntValue] : [eosv unsignedIntValue];
+  nh = [cfg[@"num_attention_heads"] unsignedIntValue];
+  nkv = [cfg[@"num_key_value_heads"] unsignedIntValue];
+  hd = [cfg[@"head_dim"] unsignedIntValue];
+  inh = [cfg[@"indexer_n_heads"] unsignedIntValue];
+  ihd = [cfg[@"indexer_head_dim"] unsignedIntValue];
+  ratio = [cfg[@"indexer_compress_ratio"] unsignedIntValue];
+  budget = [cfg[@"indexer_budget"] unsignedIntValue];
+  nk = [cfg[@"linear_num_key_heads"] unsignedIntValue];
+  nv = [cfg[@"linear_num_value_heads"] unsignedIntValue];
+  dk = [cfg[@"linear_key_head_dim"] unsignedIntValue];
+  dv = [cfg[@"linear_value_head_dim"] unsignedIntValue];
+  NSDictionary* rp = cfg[@"rope_parameters"];
+  rope_theta = [rp[@"rope_theta"] doubleValue];
+  rot = uint32_t(hd * [rp[@"partial_rotary_factor"] doubleValue]);
+  for (NSNumber* n in cfg[@"ple_layer_ids"]) ple_layers.push_back([n intValue] - 1);
+  // dense Qwen4 (model_type qwen4): a SwiGLU per layer, no experts, no PLE
+  dense = cfg[@"num_experts"] == nil;
+  if (dense) {
+    E = topk = I = 0;
+    If = [cfg[@"intermediate_size"] unsignedIntValue];
+    if (!If || If % 32) mtl::die("dense pack: intermediate_size missing or not a multiple of 32");
+    if (!ple_layers.empty()) mtl::die("dense pack with PLE layers: not a known layout");
+  }
+  if (!inh || 16 % inh || ihd % 8) mtl::die("indexer: qsa_scores needs indexer_n_heads dividing 16 and indexer_head_dim a multiple of 8");
+  {  // GDN output gate: transformers' output_gate_type, else hidden_act (pack.py writes it out)
+    id og = cfg[@"output_gate_type"];
+    if (!og || og == [NSNull null]) og = cfg[@"hidden_act"];
+    gdn_silu = [og isEqualToString:@"silu"];
+    if (!gdn_silu && ![og isEqualToString:@"sigmoid"]) mtl::die("unsupported GDN output gate (want sigmoid or silu)");
+  }
+
+  // map pack files without copying; keep them resident
+  auto t0 = std::chrono::steady_clock::now();
+  size_t total = 0;
+  if (share) {
+    files = share->files;
+  } else {
+  id<MTLResidencySet> rs;
+  {
+    MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
+    d.label = @"dankattn-weights";
+    NSError* e = nil;
+    rs = [C.dev newResidencySetWithDescriptor:d error:&e];
+    if (!rs) mtl::die("residency set", e);
+  }
+  for (NSString* f in man[@"files"]) {
+    std::string fn = [f UTF8String];
+    mtl::check_pack_filename(fn);
+    std::string p = dir + "/" + fn;
+    id<MTLBuffer> b = dankattn::mmap_file(C.dev, p, total, MAP_SHARED);
+    [rs addAllocation:b];
+    files.push_back(b);
+  }
+  [rs commit];
+  [rs requestResidency];
+  [C.q addResidencySet:rs];
+  if (mtl4 && mtl4->enabled) mtl4->add_residency_set(rs);
+  // macOS drops the wiring a few seconds after the GPU goes idle, so the first step of the next
+  // request pays for wiring the pack again. DANKATTN_RESIDENCY_MS > 0 asks again on a timer (0 = off).
+  residency.start({rs}, getenv("DANKATTN_RESIDENCY_MS") ? atoll(getenv("DANKATTN_RESIDENCY_MS")) : 1000);
+  }
+
+  NSDictionary* T = man[@"tensors"];
+  fused_layout = man[@"layout"] != nil;
+  if (dense && ![man[@"layout"][@"ffn_gu"] isEqual:@"gate_then_up"]) mtl::die("dense pack: ffn.gu layout is not gate_then_up (repack)");
+  NSString* dname = C.dev.name;
+  big_gpu = dname && ([dname containsString:@"Ultra"] || [dname containsString:@"Max"]);
+  const bool w8d_on = !(dname && [dname containsString:@"M5"]) && !(getenv("DANKATTN_W8D") && atoi(getenv("DANKATTN_W8D")) == 0);
+  auto lin = [&](const std::string& name, uint32_t slots = 1) {
+    NSDictionary* t = T[@(name.c_str())];
+    if (!t) mtl::die(("missing tensor " + name).c_str());
+    Lin l;
+    l.woff = [t[@"off"] unsignedLongLongValue];
+    l.w = mtl::checked_file(files, [t[@"file"] unsignedIntValue], l.woff, 0, name);
+    l.soff = [t[@"soff"] unsignedLongLongValue];
+    l.s = mtl::checked_file(files, [t[@"sfile"] unsignedIntValue], l.soff, 0, name + ".scales");
+    l.N = [t[@"N"] unsignedIntValue];
+    l.K = [t[@"K"] unsignedIntValue];
+    l.bits = [t[@"bits"] unsignedIntValue];
+    l.gs = [t[@"gs"] unsignedIntValue];
+    l.experts = [t[@"experts"] unsignedIntValue];
+    NSDictionary* rows = t[@"rows"];
+    for (NSString* k in rows) l.rows[[k UTF8String]] = {[rows[k][0] unsignedIntValue], [rows[k][1] unsignedIntValue]};
+    pick_split(l.N, l.K, l.gs, slots, big_gpu, l.sgs, l.ksplit);
+    if (w8d_on && slots == 1) w8d_repack(l, C);
+    return l;
+  };
+  auto raw = [&](const std::string& name) {
+    NSDictionary* t = T[@(name.c_str())];
+    if (!t) mtl::die(("missing tensor " + name).c_str());
+    Raw r;
+    r.off = [t[@"off"] unsignedLongLongValue];
+    r.bytes = [t[@"bytes"] unsignedLongLongValue];
+    r.b = mtl::checked_file(files, [t[@"file"] unsignedIntValue], r.off, r.bytes, name);
+    return r;
+  };
+  NSArray* lt = cfg[@"layer_types"];
+  L.resize(nL);
+  for (uint32_t i = 0; i < nL; i++) {
+    Layer& l = L[i];
+    std::string d = "L" + std::to_string(i);
+    l.attn = ![lt[i] isEqualToString:@"linear_attention"];
+    l.ahc_dn = lin(d + ".ahc.dn");
+    l.ahc_up = lin(d + ".ahc.up");
+    l.ahc_norm = raw(d + ".ahc.norm");
+    l.mhc_dn = lin(d + ".mhc.dn");
+    l.mhc_up = lin(d + ".mhc.up");
+    l.mhc_norm = raw(d + ".mhc.norm");
+    if (l.attn) {
+      l.in = lin(d + ".attn.in");
+      l.out = lin(d + ".attn.o");
+      l.q_norm = raw(d + ".attn.q_norm");
+      l.k_norm = raw(d + ".attn.k_norm");
+      l.iq_norm = raw(d + ".attn.indexer.q_layernorm");
+      l.ik_norm = raw(d + ".attn.indexer.k_layernorm");
+      l.Kc = C.buf(kv_bytes(cap));
+      l.Vc = C.buf(kv_bytes(cap));
+      l.rawk = C.buf(size_t(cap) * ihd * 2);
+      l.bk = C.buf(size_t(cap / ratio + 128) * ihd * 4);  // +128: score tiles read whole 32-block groups
+    } else {
+      l.in = lin(d + ".gdn.in");
+      l.out = lin(d + ".gdn.out");
+      l.conv = raw(d + ".gdn.conv");
+      l.A_log = raw(d + ".gdn.A_log");
+      l.dt_bias = raw(d + ".gdn.dt_bias");
+      l.gnorm = raw(d + ".gdn.norm");
+      l.S = C.buf(size_t(nv) * dk * dv * 4);
+      // decode/verify rows only (prefill reads yin). Joint speculation would need MP rows here,
+      // 4.6 GiB per slot, so it stays off until it is correct (generate_spec_lanes refuses).
+      // only one step is in flight and lanes commit from the driver's, so share-mode slots use the driver's
+      l.gin = share ? share->L[i].gin : C.buf(size_t(MAXM) * l.in.N * 4);
+      l.convh = C.buf(size_t(2) * 3 * (2 * nk * dk + nv * dv) * 4);
+    }
+    if (dense) {
+      l.ffn_gu = lin(d + ".ffn.gu");
+      l.ffn_dn = lin(d + ".ffn.dn");
+      if (l.ffn_gu.N != 2 * If || l.ffn_dn.K != If) mtl::die(("dense pack: " + d + ".ffn shapes do not match intermediate_size").c_str());
+    } else {
+    l.moe_in = lin(d + ".moe.in");
+    l.moe_sdown = lin(d + ".moe.sdown");
+    // split sized for one row (topk experts); fixed for every M so row bits never change
+    l.moe_gu = lin(d + ".moe.gu", topk);
+    l.moe_dn = lin(d + ".moe.dn", topk);
+    }
+    for (int pl : ple_layers)
+      if (pl == int(i)) {
+        l.ple = true;
+        l.ple_kv = lin(d + ".ple.kv");
+        l.ple_nk = raw(d + ".ple.norm_key");
+        l.ple_nq = raw(d + ".ple.norm_query");
+        l.ple_nc = raw(d + ".ple.norm_conv");
+        l.ple_conv = raw(d + ".ple.conv");
+        l.plehist = C.buf(size_t(2) * 9 * H * HC * 4);
+      }
+  }
+  if (T[@"MTP.attn.in"] && dense) mtl::die("dense pack with an MTP head: no dense MTP layout yet (MoE-shaped only)");
+  if (T[@"MTP.attn.in"]) {
+    has_mtp = true;
+    Layer& l = mtp;
+    l.attn = true;
+    l.ahc_dn = lin("MTP.ahc.dn");
+    l.ahc_up = lin("MTP.ahc.up");
+    l.ahc_norm = raw("MTP.ahc.norm");
+    l.mhc_dn = lin("MTP.mhc.dn");
+    l.mhc_up = lin("MTP.mhc.up");
+    l.mhc_norm = raw("MTP.mhc.norm");
+    l.in = lin("MTP.attn.in");
+    l.out = lin("MTP.attn.o");
+    l.q_norm = raw("MTP.attn.q_norm");
+    l.k_norm = raw("MTP.attn.k_norm");
+    l.iq_norm = raw("MTP.attn.indexer.q_layernorm");
+    l.ik_norm = raw("MTP.attn.indexer.k_layernorm");
+    l.Kc = C.buf(kv_bytes(cap));
+    l.Vc = C.buf(kv_bytes(cap));
+    l.rawk = C.buf(size_t(cap) * ihd * 2);
+    l.bk = C.buf(size_t(cap / ratio + 128) * ihd * 4);  // +128: score tiles read whole 32-block groups
+    l.moe_in = lin("MTP.moe.in");
+    l.moe_sdown = lin("MTP.moe.sdown");
+    l.moe_gu = lin("MTP.moe.gu", topk);
+    l.moe_dn = lin("MTP.moe.dn", topk);
+    mtp_mix_dn = lin("MTP.mix.dn");
+    mtp_mix_up = lin("MTP.mix.up");
+    mtp_mix_norm = raw("MTP.mix.norm");
+    mtp_fc_emb = lin("MTP.fc_emb");
+    mtp_fc_hid = lin("MTP.fc_hid");
+    mtp_norm_emb = raw("MTP.norm_emb");
+    mtp_norm_hid = raw("MTP.norm_hid");
+    if (T[@"MTP.lm_head_sub"] && !(getenv("DANKATTN_FULL_DRAFT_HEAD") && atoi(getenv("DANKATTN_FULL_DRAFT_HEAD")) != 0)) {
+      mtp_head = lin("MTP.lm_head_sub");
+      sub_ids = raw("MTP.lm_head_sub_ids");
+      has_draft_head = has_sub_head = true;
+    } else if (T[@"MTP.lm_head_w4"]) {
+      mtp_head = lin("MTP.lm_head_w4");
+      has_draft_head = true;
+    }
+  }
+  mix_dn = lin("mix.dn");
+  mix_up = lin("mix.up");
+  mix_norm = raw("mix.norm");
+  lm_head = lin("lm_head");
+  embed = raw("embed");
+  if (share) {
+    vision = share->vision;
+  } else if (!(getenv("DANKATTN_VISION") && atoi(getenv("DANKATTN_VISION")) == 0)) {
+    auto v = std::make_shared<QVision>();
+    if (v->load(C, dir + "/vision")) {
+      if (v->out_H != H) mtl::die("vision sub-pack: out_hidden_size != hidden_size");
+      if (!v->mrope_interleaved || v->mrope_section[0] + v->mrope_section[1] + v->mrope_section[2] != rot / 2)
+        mtl::die("vision sub-pack: only interleaved MRoPE with sections summing to rot / 2 is supported");
+      vision = v;
+      fprintf(stderr, "dankattn: vision tower %u blocks, %.0f MB\n", v->nL, v->mapped_bytes / 1e6);
+    }
+  }
+
+  // kernels
+  const std::string kdir = mtl::tree_root() + "/engine/kernels/";
+  std::string mm = mtl::slurp(kdir + "mm2.metal");
+  std::string ops = mtl::slurp(kdir + "ops.metal");
+  std::string at = mtl::slurp(kdir + "attn.metal");
+  const bool apple9_mma = !(dname && [dname containsString:@"M5"]);
+  std::map<std::string, std::string> b16 = {{"XMASK", "1"}};
+  if (apple9_mma) b16["APPLE9_MMA"] = "1";
+  if (getenv("DANKATTN_PF")) b16["PF"] = getenv("DANKATTN_PF");
+  if (w8d_on) b16["W8D"] = "1";
+  if (w8d_on && !(getenv("DANKATTN_W4S") && atoi(getenv("DANKATTN_W4S")) == 0)) b16["W4S"] = "1";
+  if (getenv("DANKATTN_XMASK") && atoi(getenv("DANKATTN_XMASK")) == 0) b16.erase("XMASK");
+  if (getenv("DANKATTN_XFIRST") && atoi(getenv("DANKATTN_XFIRST")) != 0) b16["XFIRST"] = "1";
+  auto with = [&](std::map<std::string, std::string> m, std::map<std::string, std::string> extra) {
+    for (auto& [k, v] : extra) m[k] = v;
+    return m;
+  };
+  // an mm2 pipeline, plus its TILES 2 / 4 twins when steps can exceed 16 rows (not for gathered tiles)
+  auto mm2pipe = [&](std::map<std::string, std::string> d) {
+    id<MTLComputePipelineState> p = C.pipe(mm, "mm2", d);
+    if (MAXM > 16 && !d.count("GATHER"))
+      mm2_tiled[(__bridge void*)p] = {C.pipe(mm, "mm2", with(d, {{"TILES", "2"}})), C.pipe(mm, "mm2", with(d, {{"TILES", "4"}}))};
+    return p;
+  };
+  k_mm_w8g128 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "128"}}));
+  k_mm_w8g64 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "64"}}));
+  k_mm_w4g128 = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "128"}}));
+  k_mm_w4g128_grp = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "128"}, {"GROUPED", "1"}}));
+  k_mm_w4g64_grp = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "64"}, {"GROUPED", "1"}}));
+  for (auto& ly : L) has_e8 = has_e8 || ly.moe_gu.bits == 8 || ly.moe_dn.bits == 8;
+  if (has_draft_head || mtp.moe_gu.N) has_e8 = has_e8 || mtp.moe_gu.bits == 8 || mtp.moe_dn.bits == 8;
+  if (has_e8) {
+    k_mm_w8g128_grp = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "128"}, {"GROUPED", "1"}}));
+    k_mm_w8g64_grp = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "64"}, {"GROUPED", "1"}}));
+  }
+  k_mm_w4g64 = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "64"}}));
+  for (int b4 = 0; b4 < 2; b4++)
+    for (int gi = 0; gi < 2; gi++) {
+      std::map<std::string, std::string> d = with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}});
+      k_epi1[b4][gi] = mm2pipe(with(d, {{"EPI", "1"}}));
+      k_epi2[b4][gi] = mm2pipe(with(d, {{"EPI", "2"}}));
+    }
+  use_mmp = !getenv("DANKATTN_NO_MMP") && (!apple9_mma || (getenv("DANKATTN_ALLOW_M4_MMP") && atoi(getenv("DANKATTN_ALLOW_M4_MMP")) != 0));
+  pf_mm = getenv("DANKATTN_PF_MM") != nullptr;
+  red2 = getenv("DANKATTN_RED2") ? atoi(getenv("DANKATTN_RED2")) != 0 : red2;
+  rmask_ok = !(getenv("DANKATTN_RMASK") && !atoi(getenv("DANKATTN_RMASK")));
+  {
+    auto mbv = [](const char* k, double d) { return size_t((getenv(k) ? atof(getenv(k)) : d) * 1048576) & ~size_t(4095); };
+    const bool ride = getenv("DANKATTN_RIDE") ? (atoi(getenv("DANKATTN_RIDE")) != 0) : big_gpu;
+    if (ride) {
+      pf_hc = mbv("DANKATTN_PF_HC", 2);
+      pf_gdn = mbv("DANKATTN_PF_GDN", 2);
+      pf_route = mbv("DANKATTN_PF_ROUTE", 2);
+      pf_comb = mbv("DANKATTN_PF_COMB", 2);
+    } else {
+      pf_hc = pf_gdn = pf_route = pf_comb = 0;
+    }
+  }
+  if (getenv("DANKATTN_PF_MB")) pf_mb = size_t(atof(getenv("DANKATTN_PF_MB")) * 1048576) & ~size_t(4095);
+  if (getenv("DANKATTN_MMP_MIN")) mmp_min = uint32_t(atoi(getenv("DANKATTN_MMP_MIN")));
+  if (getenv("DANKATTN_MMP_CH")) mmp_ch = uint32_t(atoi(getenv("DANKATTN_MMP_CH")));
+  attn_mma = !getenv("DANKATTN_ATTN_SCALAR") && (!apple9_mma || (getenv("DANKATTN_ALLOW_M4_ATTN_MMA") && atoi(getenv("DANKATTN_ALLOW_M4_ATTN_MMA")) != 0)) && hd == 256 && nh / nkv <= 16;
+  for (int gi = 0; gi < 2; gi++)
+    k_frag_q8[gi] = C.pipe(mm, "frag_q8", with(b16, {{"GS", gi ? "64" : "128"}}));
+  for (int gi = 0; gi < 2; gi++)
+    for (int ep = 0; ep < 3; ep++)
+    {
+      k_mm_sm[gi][ep] = C.pipe(mm, "mm_sm", with(b16, {{"WBITS", "8"}, {"GS", gi ? "64" : "128"}}), {{0u, ep}});
+      g_mm_sm2[gi][ep] = C.pipe(mm, "mm_sm", with(b16, {{"WBITS", "8"}, {"GS", gi ? "64" : "128"}, {"SM_RB", "2"}}), {{0u, ep}});
+    }
+  for (int b4 = 0; b4 < 2; b4++)
+    for (int gi = 0; gi < 2; gi++)
+      for (int ep = 0; ep < 3; ep++) {
+        k_mmp[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}}));
+        k_mmp_nf2[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
+        k_mmp_nf1f[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "1"}, {"MMP_FAST", "1"}}));
+        if (attn_mma)
+          k_mmp_i8[b4][gi][ep] = C.pipe(mm, "mmp", with(b16, {{"WBITS", b4 ? "4" : "8"}, {"GS", gi ? "64" : "128"}, {"EPI", std::to_string(ep)}, {"MMP_CH", std::to_string(mmp_ch)}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}}));
+      }
+
+  for (int b8 = 0; b8 < (has_e8 ? 2 : 1); b8++) {
+    const char* wb = b8 ? "8" : "4";
+    for (int gi = 0; gi < 2; gi++)
+      k_epi3[b8][gi] = mm2pipe(with(with(b16, {{"WBITS", wb}, {"GS", gi ? "64" : "128"}, {"GROUPED", "1"}}), {{"EPI", "3"}}));
+    for (int gi = 0; gi < 2; gi++) {
+      const auto d = with(b16, {{"WBITS", wb}, {"GS", gi ? "64" : "128"}, {"GROUPED", "1"}, {"GATHER", "1"}});
+      k_epi3_ga[b8][gi] = mm2pipe(with(d, {{"EPI", "3"}}));
+      k_grp_ga[b8][gi] = mm2pipe(d);
+    }
+  }
+  k_mm_w4g128_grp_x2 = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "128"}, {"GROUPED", "1"}, {"XMODE", "2"}}));
+  k_mm_w8g64_x1 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "64"}, {"XMODE", "1"}}));
+  hct = getenv("DANKATTN_HCT") ? atoi(getenv("DANKATTN_HCT")) : 1024;
+  if (getenv("DANKATTN_PIPEINFO")) {
+    for (auto [n, pp] : std::vector<std::pair<const char*, id<MTLComputePipelineState>>>{{"w8g128", k_mm_w8g128}, {"w4g64grp", k_mm_w4g64_grp}, {"epi1w8", k_epi1[0][0]}, {"epi2w8g64", k_epi2[0][1]}, {"epi3g64", k_epi3[0][1]}})
+      fprintf(stderr, "pipe %-10s maxThreads %lu simdWidth %lu\n", n, (unsigned long)pp.maxTotalThreadsPerThreadgroup, (unsigned long)pp.threadExecutionWidth);
+  }
+  {  // hc_pre keeps a (row, stream)'s H values in registers sized at compile time (2560 = Flash-Next)
+    std::map<std::string, std::string> hd_ = {{"HCT", std::to_string(hct)}};
+    if (getenv("DANKATTN_HC_SORT1")) hd_["HC_SORT1"] = "1";  // the old single-thread routing sort in hc_pre (A/B)
+    if (H > 2560) hd_["HC_HMAX"] = std::to_string(H);
+    k_hc_pre = C.pipe(ops, "hc_pre", hd_);
+    std::map<std::string, std::string> hd_pf = {{"HCT", "256"}};
+    if (H > 2560) hd_pf["HC_HMAX"] = std::to_string(H);
+    k_hc_pre_pf = C.pipe(ops, "hc_pre_pf", hd_pf);
+  }
+  k_hc_mid = C.pipe(ops, "hc_mid");
+  k_hc_mix = C.pipe(ops, "hc_mix");
+  // GDN pipelines: silu-gated models compile ops.metal with GDN_GATE_SILU; sigmoid models build
+  // exactly the library they did before (same source, no extra define)
+  const std::map<std::string, std::string> gdn_defs =
+      gdn_silu ? std::map<std::string, std::string>{{"GDN_GATE_SILU", "1"}} : std::map<std::string, std::string>{};
+  k_gdn = C.pipe(ops, "gdn_step", gdn_defs);
+  k_gdn_acc = C.pipe(ops, "gdn_step_acc", gdn_defs);
+  if (dense) k_ffn_act = C.pipe(ops, "ffn_act");
+  k_embed = C.pipe(ops, "embed");
+  if (vision) k_embed_vis = C.pipe(ops, "embed_vis");
+  k_argmax = C.pipe(ops, "argmax_rows");
+  k_route = C.pipe(ops, "moe_route");
+  k_plan = C.pipe(ops, "moe_plan");
+  if (!dense) {
+    k_plan_lists = C.pipe(ops, "moe_plan_lists");
+    for (int b8 = 0; b8 < (has_e8 ? 2 : 1); b8++)
+    for (int gi = 0; gi < 2; gi++) {
+      const std::string gs = gi ? "64" : "128", wb = b8 ? "8" : "4";
+      k_mmpg_gu[b8][gi][0] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "1"}, {"MMP_FAST", "0"}}));
+      k_mmpg_gu[b8][gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
+      k_mmpg_dn[b8][gi][0] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "1"}, {"MMP_FAST", "0"}}));
+      k_mmpg_dn[b8][gi][1] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}}));
+      if (attn_mma) {
+        k_mmpg_gu_i8[b8][gi] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"EPI", "3"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}}));
+        k_mmpg_dn_i8[b8][gi] = C.pipe(mm, "mmpg", with(b16, {{"WBITS", wb}, {"GS", gs}, {"GROUPED", "1"}, {"MMP_CH", "4"}, {"MMP_NF", "2"}, {"MMP_FAST", "1"}, {"MMP_I8", "1"}}));
+      }
+    }
+  }
+  k_act = C.pipe(ops, "moe_act");
+  k_comb = C.pipe(ops, "moe_combine");
+  k_ple_gate = C.pipe(ops, "ple_gate");
+  k_ple_conv = C.pipe(ops, "ple_conv");
+  k_ple_conv_acc = C.pipe(ops, "ple_conv_acc");
+  k_attn_prep = C.pipe(at, "attn_prep");
+  k_attn_blocks = C.pipe(at, "attn_blocks");
+  k_qsa = C.pipe(at, "qsa_select");
+  k_qsa_scores = C.pipe(at, "qsa_scores");
+  if (kv8 && !attn_mma) mtl::die("DANKATTN_KV8 needs the matrix-unit attention (hd 256, no DANKATTN_ATTN_SCALAR)");
+  k_attn_rows = C.pipe(at, attn_mma ? "attn_rows_mma" : "attn_rows");
+  k_attn_merge = C.pipe(at, "attn_merge");
+  if (attn_mma) {
+    k_attn_prefill = C.pipe(at, "attn_prefill_mma");
+    k_attn_rows_pf = C.pipe(at, "attn_rows_pf_mma");
+    k_attn_rows_pf2 = C.pipe(at, "attn_rows_pf2_mma");
+  } else if (apple9_mma && hd == 256 && !kv8 && !getenv("DANKATTN_ATTN_SCALAR")) {
+    // Apple9: dense prefill attention on f32 8x8 simdgroup matrices; decode/verify keep attn_rows
+    k_attn_prefill = C.pipe(at, "attn_prefill_sg");
+    // sparse (QSA) prefill rows: attn_rows_sg takes the free k_attn_rows_pf slot (the M5 pipelines are not built here)
+    if (nh / nkv <= 8 && !(getenv("DANKATTN_ATTN_PF2") && atoi(getenv("DANKATTN_ATTN_PF2")) == 0)) k_attn_rows_pf = C.pipe(at, "attn_rows_sg");
+  }
+  lane_batch = !(getenv("DANKATTN_LANE_BATCH") && atoi(getenv("DANKATTN_LANE_BATCH")) == 0) && attn_mma;
+  if (lane_batch) {
+    k_gdn_lanes = C.pipe(ops, "gdn_lanes", gdn_defs);
+    const std::map<std::string, std::string> ld = {{"LANES", "1"}};
+    k_attn_prep_l = C.pipe(at, "attn_prep", ld);
+    k_attn_blocks_l = C.pipe(at, "attn_blocks", ld);
+    k_attn_rows_l = C.pipe(at, "attn_rows_mma", ld);
+    k_attn_merge_l = C.pipe(at, "attn_merge", ld);
+    lane_attn_tab = C.buf(size_t(nL + 1) * NSLOT * 48);  // per attention layer (the MTP layer last), per lane
+    lane_gdn_tab = C.buf(size_t(nL) * NSLOT * 32);
+    rowlane = C.buf(MAXM);
+    rope_lanes = C.buf(size_t(2) * MAXM * rot * 4);
+    rope_blk_lanes = C.buf(size_t(2) * MAXM * rot * 4);
+  }
+  k_copy = C.pipe(ops, "copy_rows");
+  k_rms_frag = C.pipe(ops, "rms_frag");
+  k_mtp_fuse = C.pipe(ops, "mtp_fuse");
+  k_gdn_pre = C.pipe(ops, "gdn_pre", gdn_defs);
+  k_gdn_scan = C.pipe(ops, "gdn_scan", gdn_defs);
+  k_gdn_post = C.pipe(ops, "gdn_post", gdn_defs);
+  if (attn_mma && dk == 128 && dv == 128 && MP >= 1024) {
+    std::string gc = mtl::slurp(kdir + "gdn_chunk.metal");
+    k_gdn_chunk_wy = C.pipe(gc, "gdn_chunk_wy");
+    k_gdn_chunk_recur = C.pipe(gc, "gdn_chunk_recur");
+  }
+  // Per-step scratch (nothing in it outlives one step) is the driver's in a slot built with `share`:
+  // steps of different slots are encoded one at a time on the serving thread, never interleaved.
+  // Per-conversation state (caches, recurrent state, h_last_row, MTP seed/drafts, gin) stays per slot.
+  g_qn = share ? share->g_qn : C.buf(size_t(MP) * nv * dv * 4);
+  g_kn = share ? share->g_kn : C.buf(size_t(MP) * nv * dv * 4);
+  g_vv = share ? share->g_vv : C.buf(size_t(MP) * nv * dv * 4);
+  g_o = share ? share->g_o : C.buf(size_t(MP) * nv * dv * 4);
+  g_bd = share ? share->g_bd : C.buf(size_t(MP) * nv * 2 * 4);
+  if (k_gdn_chunk_wy) {
+    const size_t nch = (size_t(MP) + 31) / 32;
+    g_w  = share ? share->g_w  : C.buf(size_t(nv) * nch * 32 * dv * 2);
+    g_u  = share ? share->g_u  : C.buf(size_t(nv) * nch * 32 * dv * 2);
+    g_ks = share ? share->g_ks : C.buf(size_t(nv) * nch * 32 * dv * 2);
+    g_qs = share ? share->g_qs : C.buf(size_t(nv) * nch * 32 * dv * 2);
+    g_p  = share ? share->g_p  : C.buf(size_t(nv) * nch * 32 * 32 * 2);
+    g_gc = share ? share->g_gc : C.buf(size_t(nv) * nch * 4);
+  }
+  if (attn_mma) {
+    const size_t maxK = std::max<size_t>(size_t(H) * HC, std::max<size_t>(size_t(nv) * dv, size_t(nh) * hd));
+    const size_t max_i8 = std::max<size_t>(size_t(MP) * maxK, size_t(MP) * topk * I);
+    const size_t max_sc = std::max<size_t>(size_t(MP) * (maxK / 64), size_t(MP) * topk * (I / 64));
+    x_i8 = share ? share->x_i8 : C.buf(max_i8);
+    x_sc = share ? share->x_sc : C.buf(max_sc * 4);
+  }
+  k_route_rows = C.pipe(ops, "moe_route_rows");
+  k_plan_tiles = C.pipe(ops, "moe_plan_tiles");
+  k_plan_count = C.pipe(ops, "plan_count");
+  k_plan_prefix = C.pipe(ops, "plan_prefix");
+  k_plan_scatter = C.pipe(ops, "plan_scatter");
+  k_zero = C.pipe(ops, "zero_u32");
+  k_copy_u32 = C.pipe(ops, "copy_u32");
+  plan_cnt = C.buf(512 * 4);
+  memset(plan_cnt.contents, 0, 512 * 4);
+  plan_first = C.buf(513 * 4);
+  k_gather = C.pipe(ops, "moe_gather");
+  k_comb_tiles = C.pipe(ops, "moe_combine_tiles");
+  k_sample = C.pipe(ops, "sample_rows");
+  if (!(getenv("DANKATTN_SAMPLE2") && atoi(getenv("DANKATTN_SAMPLE2")) == 0)) {
+    k_sample_chunk = C.pipe(ops, "sample_chunk");
+    k_sample_merge = C.pipe(ops, "sample_merge");
+  }
+  k_map_ids = C.pipe(ops, "map_ids");
+
+  // scratch
+  const uint32_t W = H * HC, M = MP, SL = MAXM * topk;
+  maxtiles = MP * topk / 16 + E;
+  auto maxsplitN = [&](std::initializer_list<const Lin*> ls) {
+    size_t m = 0;
+    for (auto* l : ls) m = std::max(m, size_t(l->ksplit) * l->N);
+    return m;
+  };
+  auto maxN = [&](std::initializer_list<const Lin*> ls) {
+    size_t m = 0;
+    for (auto* l : ls) m = std::max(m, size_t(l->N));
+    return m;
+  };
+  size_t yin_n = 0, ydn_n = 0, ymw_n = 0, yo_n = 0, part_n = 0, gpart = 0;
+  for (auto& l : L) {
+    yin_n = std::max(yin_n, maxN({&l.in, &l.moe_in}));
+    if (l.ple) yin_n = std::max(yin_n, maxN({&l.ple_kv}));
+    ydn_n = std::max(ydn_n, maxN({&l.ahc_dn, &l.mhc_dn}));
+    ymw_n = std::max(ymw_n, maxN({&l.ahc_up, &l.mhc_up}));
+    yo_n = std::max(yo_n, maxN({&l.out, &l.moe_sdown}));
+    part_n = std::max(part_n, maxsplitN({&l.in, &l.moe_in, &l.ahc_dn, &l.mhc_dn, &l.ahc_up, &l.mhc_up, &l.out, &l.moe_sdown}));
+    if (dense) part_n = std::max(part_n, maxsplitN({&l.ffn_gu, &l.ffn_dn}));
+    // grouped partials hold one decode step: at most min(SL, E) expert slots of MAXM rows each
+    gpart = std::max({gpart, std::min<size_t>(SL, E) * MAXM * l.moe_gu.ksplit * l.moe_gu.N,
+                      std::min<size_t>(SL, E) * MAXM * l.moe_dn.ksplit * l.moe_dn.N});
+    if (l.ple) part_n = std::max(part_n, maxsplitN({&l.ple_kv}));
+  }
+  ydn_n = std::max(ydn_n, maxN({&mix_dn}));
+  ymw_n = std::max(ymw_n, maxN({&mix_up}));
+  part_n = std::max(part_n, maxsplitN({&mix_dn, &mix_up}));
+  // lm_head only runs on <= max(MAXM, SROWS) rows and only uses `part` when ksplit > 1;
+  // with use_mmp enabled, M >= mmp_min uses mmp (no split-K partials in `part`).
+  const size_t lm_part = lm_head.ksplit > 1 ? size_t(std::max(MAXM, SROWS)) * lm_head.ksplit * lm_head.N : 0;
+  const size_t dense_part = (use_mmp ? size_t(std::max(MAXM, mmp_min)) : size_t(M)) * part_n;
+  part = share ? share->part : C.buf(std::max({dense_part, lm_part, gpart}) * 4 + size_t(maxtiles) * 16 * H * 4 * 5);
+  counters = C.buf(size_t(64) << 12);
+  memset(counters.contents, 0, counters.length);
+  ids = C.buf(M * 4);
+  h = share ? share->h : C.buf(size_t(M) * W * 4);
+  hn = share ? share->hn : C.buf(size_t(M) * W * 4);
+  hnf = share ? share->hnf : C.buf(size_t(M) * W * 2);
+  ydn = share ? share->ydn : C.buf(M * ydn_n * 4);
+  df = share ? share->df : C.buf(size_t(M) * R * 2);
+  inj = share ? share->inj : C.buf(M * HC * 4);
+  ymw = share ? share->ymw : C.buf(M * ymw_n * 4);
+  x = share ? share->x : C.buf(size_t(M) * H * 4);
+  xf = share ? share->xf : C.buf(size_t(M) * H * 2);
+  yin = share ? share->yin : C.buf(M * yin_n * 4);
+  of = share ? share->of : C.buf(size_t(M) * nv * dv * 2 > size_t(M) * nh * hd * 2 ? size_t(M) * nv * dv * 2 : size_t(M) * nh * hd * 2);
+  yo = share ? share->yo : C.buf(M * yo_n * 4);
+  topi = C.buf(size_t(MP) * topk * 4);
+  topw = C.buf(size_t(MP) * topk * 4);
+  sgate = C.buf(M * 4);
+  shf = share ? share->shf : C.buf(size_t(M) * I * 2);
+  slots = C.buf(std::max<size_t>(SL, E) * 4);
+  nslots = C.buf(16);
+  slot_of = C.buf(size_t(MP) * topk * 4);
+  rmask = C.buf(size_t(E) * 4 * 4);
+  roff = C.buf(std::max<size_t>(E, 1) * 4);
+  rcnt = C.buf(std::max<size_t>(E, 1) * 4);
+  rlist = C.buf(std::max<size_t>(size_t(MP) * topk, 1) * 4);
+  wtile = C.buf(std::max<size_t>(maxtiles, 1) * 4);
+  mmpg_ind = C.buf(64);
+  // a step's expert slots are distinct experts: at most min(MAXM * topk, E), each MAXM rows
+  const size_t ex_rows = std::max<size_t>(std::min<size_t>(SL, E) * MAXM, size_t(maxtiles) * 16);
+  // dense: one gate|up output row per step row (prefill MP rows), af its silu(gate) * up fragment
+  ygu = share ? share->ygu : C.buf(dense ? size_t(M) * L[0].ffn_gu.N * 4 : ex_rows * L[0].moe_gu.N * 4);
+  af = share ? share->af : C.buf(dense ? size_t(M) * If * 2 : ex_rows * I * 2);
+  yd = share ? share->yd : C.buf(ex_rows * L[0].moe_dn.N * 4);
+  tile_exp = C.buf(size_t(maxtiles) * 4);
+  ntiles = C.buf(16);
+  tile_rows = C.buf(size_t(maxtiles) * 16 * 4);
+  assign_pos = C.buf(size_t(MP) * topk * 4);
+  xg = share ? share->xg : C.buf(size_t(maxtiles) * 16 * H * 2);
+  ysh = share ? share->ysh : C.buf(M * yo_n * 4);
+  moe_o = share ? share->moe_o : C.buf(size_t(M) * H * 4);
+  logits = share ? share->logits : C.buf(size_t(std::max(MAXM, SROWS)) * lm_head.N * 4);
+  pf_sink = C.buf(16384);
+  amax_i = C.buf(M * 4);
+  amax_v = C.buf(M * 4);
+  amax_m = C.buf(M * 4);
+  draft_m = C.buf(64 * 4);
+  rope = C.buf(size_t(2) * M * rot * 4);
+  rope_blk = C.buf(size_t(2) * M * rot * 4);
+  rope_slot[0] = rope;
+  rope_blk_slot[0] = rope_blk;
+  for (int i = 1; i < NSLOT; i++) {
+    rope_slot[i] = C.buf(size_t(2) * MAXM * rot * 4);
+    rope_blk_slot[i] = C.buf(size_t(2) * MAXM * rot * 4);
+  }
+  draft_out = C.buf(64);
+  if (vision) {
+    vis_step = C.buf(size_t(MP) * H * 2);
+    vis_rowmap = C.buf(size_t(MP) * 4);
+  }
+  h_last_row = C.buf(size_t(W) * 4);
+  for (int i = 0; i < NSLOT; i++) mtp_ids[i] = C.buf(MP * 4);
+  q = share ? share->q : C.buf(size_t(M) * nh * hd * 4);
+  attn_part = share ? share->attn_part : C.buf(size_t(M) * nh * ASPLIT * (hd + 2) * 4);
+  gate = share ? share->gate : C.buf(size_t(M) * nh * hd * 4);
+  iq = share ? share->iq : C.buf(size_t(M) * inh * ihd * 4);
+  scores = share ? share->scores : C.buf(size_t(M) * (cap / ratio + 1) * 4);
+  sel = C.buf(size_t(M) * (budget / ratio) * 4);
+  {
+    const char* e = getenv("DANKATTN_QSA_MT_NB");
+    qmt_nb = e ? uint32_t(atoi(e)) : 16384u;
+    if (qmt_nb && cap / ratio >= qmt_nb && !share) {
+      qmt_cmax = (cap / ratio + QMT_CH - 1) / QMT_CH;
+      qmt_h = C.buf(size_t(MAXM) * 1024 * 4);
+      qmt_c = C.buf(size_t(MAXM) * (2 * qmt_cmax + 2) * 4);
+      memset(qmt_h.contents, 0, qmt_h.length);
+      k_qsa_mt = C.pipe(at, "qsa_mt");
+    } else {
+      qmt_nb = 0;
+    }
+  }
+  if (k_sample_chunk) {
+    samp_rows = std::max<uint32_t>(MAXM, 32);
+    samp_cand = share ? share->samp_cand : C.buf(size_t(samp_rows) * ((std::max<uint32_t>(vocab, lm_head.N) + 8191) / 8192) * 64 * 4);
+  }
+  nsel_trunk = C.buf(M * 4);
+  nsel_mtp = C.buf(M * 4);
+  nsel = nsel_trunk;
+  ple_event = [C.dev newSharedEvent];
+  ple_e = C.buf(size_t(M) * H * 2);
+  h_tgt = C.buf(size_t(M) * W * 4);
+  hsrc = C.buf(size_t(M) * W * 4);
+  mtp_h = C.buf(size_t(M) * W * 4);
+  seed_h = C.buf(size_t(W) * 4);
+  for (int i = 0; i < NSLOT; i++) seed_h_lane[i] = C.buf(size_t(W) * 4);
+  erows = share ? share->erows : C.buf(size_t(M) * H * 4);
+  pe = share ? share->pe : C.buf(size_t(M) * H * 4);
+  ph = share ? share->ph : C.buf(size_t(M) * H * 4);
+  ple_gv = share ? share->ple_gv : C.buf(size_t(M) * W * 4);
+  ple_gvn = share ? share->ple_gvn : C.buf(size_t(M) * W * 4);
+  // the PLE n-gram table only when some layer has PLE (dense Qwen4 has none, and no ngram.json)
+  ngram = share ? share->ngram : ple_layers.empty() ? nullptr : new NgramTable(dir + "/ngram.json", H);
+  // Optional DFlash2 overlay drafter (dflash2_manifest.json + pack-df2-*.bin)
+  {
+    const char* dp_env = getenv("DANKATTN_DRAFTER");
+    std::string dpref = dp_env ? dp_env : "auto";
+    NSData* df2jd = (dpref == "auto" || dpref == "dflash2")
+                        ? [NSData dataWithContentsOfFile:@((dir + "/dflash2_manifest.json").c_str())]
+                        : nil;
+    if (df2jd) {
+      NSDictionary* dman = [NSJSONSerialization JSONObjectWithData:df2jd options:0 error:nil];
+      if (!dman || !dman[@"dflash2_config"]) mtl::die("dflash2_manifest.json: invalid JSON");
+      NSDictionary* dc = dman[@"dflash2_config"];
+      has_df2 = true;
+      df2_nL = [dc[@"num_hidden_layers"] unsignedIntValue];
+      df2_nh = [dc[@"num_attention_heads"] unsignedIntValue];
+      df2_nkv = [dc[@"num_key_value_heads"] unsignedIntValue];
+      df2_hd = [dc[@"head_dim"] unsignedIntValue];
+      df2_I = [dc[@"intermediate_size"] unsignedIntValue];
+      df2_block = [dc[@"block_size"] unsignedIntValue];
+      df2_mask_id = [dc[@"mask_token_id"] unsignedIntValue];
+      df2_window = [dc[@"sliding_window"] unsignedIntValue];
+      df2_conv_gs = [dc[@"conv_group_size"] unsignedIntValue];
+      df2_cap = df2_window;
+      df2_eps = [dc[@"rms_norm_eps"] floatValue];
+      df2_rope_theta = [dc[@"rope_theta"] floatValue];
+      if (dc[@"final_logit_softcapping"] && dc[@"final_logit_softcapping"] != [NSNull null])
+        df2_softcap = [dc[@"final_logit_softcapping"] floatValue];
+      df2_has_sel = dc[@"has_selector"] && [dc[@"has_selector"] boolValue] &&
+                    !(getenv("DANKATTN_DF2_NO_SEL") && atoi(getenv("DANKATTN_DF2_NO_SEL")) != 0);
+      df2_target_layers.clear();
+      for (NSNumber* tl in dc[@"target_layer_ids"]) df2_target_layers.push_back([tl unsignedIntValue]);
+      const int tap_off = getenv("DANKATTN_DF2_TAP_OFF") ? atoi(getenv("DANKATTN_DF2_TAP_OFF")) : 0;
+      df2_tap_at_layer.assign(nL + 1, -1);
+      for (size_t ti = 0; ti < df2_target_layers.size(); ti++) {
+        const int cap_li = int(df2_target_layers[ti]) + 1 + tap_off;
+        if (cap_li >= 0 && cap_li <= int(nL)) df2_tap_at_layer[cap_li] = int(ti);
+      }
+      if (share) {
+        df2_files = share->df2_files;
+      } else {
+        MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
+        d.label = @"dankattn-df2-weights";
+        NSError* e = nil;
+        id<MTLResidencySet> rs = [C.dev newResidencySetWithDescriptor:d error:&e];
+        if (!rs) mtl::die("df2 residency set", e);
+        for (NSString* f in dman[@"files"]) {
+          std::string fn = [f UTF8String];
+          mtl::check_pack_filename(fn);
+          id<MTLBuffer> b = dankattn::mmap_file(C.dev, dir + "/" + fn, total, MAP_SHARED);
+          [rs addAllocation:b];
+          df2_files.push_back(b);
+        }
+        [rs commit];
+        [rs requestResidency];
+        [C.q addResidencySet:rs];
+        if (mtl4 && mtl4->enabled) mtl4->add_residency_set(rs);
+        residency.start({rs}, getenv("DANKATTN_RESIDENCY_MS") ? atoll(getenv("DANKATTN_RESIDENCY_MS")) : 1000);
+      }
+      NSDictionary* DT = dman[@"tensors"];
+      auto dlin = [&](const std::string& name) {
+        NSDictionary* t = DT[@(name.c_str())];
+        if (!t) mtl::die(("df2 missing tensor " + name).c_str());
+        Lin l;
+        l.woff = [t[@"off"] unsignedLongLongValue];
+        l.w = mtl::checked_file(df2_files, [t[@"file"] unsignedIntValue], l.woff, 0, name);
+        l.soff = [t[@"soff"] unsignedLongLongValue];
+        l.s = mtl::checked_file(df2_files, [t[@"sfile"] unsignedIntValue], l.soff, 0, name + ".scales");
+        l.N = [t[@"N"] unsignedIntValue];
+        l.K = [t[@"K"] unsignedIntValue];
+        l.bits = [t[@"bits"] unsignedIntValue];
+        l.gs = [t[@"gs"] unsignedIntValue];
+        l.experts = 1;
+        pick_split(l.N, l.K, l.gs, 1, big_gpu, l.sgs, l.ksplit);
+        if (w8d_on) w8d_repack(l, C);
+        // Small DFlash2 projections (N <= 4096) avoid split-K atomic join overhead with ksplit=1, sgs=8.
+        if (big_gpu && l.N <= 4096u && (l.K / l.gs) >= 8u && (l.K / l.gs) % 8u == 0u) {
+          l.ksplit = 1u;
+          l.sgs = 8u;
+        }
+        return l;
+      };
+      auto draw = [&](const std::string& name) {
+        NSDictionary* t = DT[@(name.c_str())];
+        if (!t) mtl::die(("df2 missing tensor " + name).c_str());
+        Raw r;
+        r.off = [t[@"off"] unsignedLongLongValue];
+        r.bytes = [t[@"bytes"] unsignedLongLongValue];
+        r.b = mtl::checked_file(df2_files, [t[@"file"] unsignedIntValue], r.off, r.bytes, name);
+        return r;
+      };
+      df2_fc = dlin("df2.fc");
+      df2_hidden_norm = draw("df2.hidden_norm");
+      df2_norm = draw("df2.norm");
+      if (df2_has_sel && DT[@"df2.sel.hproj"]) {
+        df2_sel_hproj = dlin("df2.sel.hproj");
+        df2_sel_pred_cb = draw("df2.sel.pred_cb");
+        df2_sel_succ_cb = draw("df2.sel.succ_cb");
+      } else {
+        df2_has_sel = false;
+      }
+      df2_L.resize(df2_nL);
+      for (uint32_t i = 0; i < df2_nL; i++) {
+        auto& dl = df2_L[i];
+        std::string dp = "df2.L" + std::to_string(i);
+        dl.attn_norm = draw(dp + ".attn_norm");
+        dl.mlp_norm = draw(dp + ".mlp_norm");
+        dl.q_norm = draw(dp + ".q_norm");
+        dl.k_norm = draw(dp + ".k_norm");
+        dl.attn_conv_base = draw(dp + ".attn_conv.base");
+        dl.mlp_conv_base = draw(dp + ".mlp_conv.base");
+        dl.qkv = dlin(dp + ".attn.qkv");
+        dl.kv = dlin(dp + ".attn.kv");
+        dl.o = dlin(dp + ".attn.o");
+        dl.attn_conv_kproj = dlin(dp + ".attn_conv.kproj");
+        dl.mlp_gu = dlin(dp + ".mlp.gu");
+        dl.mlp_dn = dlin(dp + ".mlp.dn");
+        dl.mlp_conv_kproj = dlin(dp + ".mlp_conv.kproj");
+        dl.k_cache = C.buf(size_t(df2_cap) * df2_nkv * df2_hd * 2);
+        dl.v_cache = C.buf(size_t(df2_cap) * df2_nkv * df2_hd * 2);
+      }
+      const std::string df2s = mtl::slurp(kdir + "df2.metal");
+      k_df2_gpu_accept = C.pipe(df2s, "df2_gpu_accept");
+      k_df2_tap_mean = C.pipe(df2s, "df2_tap_mean");
+      k_df2_cat_taps = C.pipe(df2s, "df2_cat_taps");
+      k_df2_embed = C.pipe(df2s, "df2_embed");
+      k_df2_embed_rms = C.pipe(df2s, "df2_embed_rms");
+      k_df2_rms = C.pipe(df2s, "df2_rms");
+      k_df2_conv = C.pipe(df2s, "df2_conv");
+      k_df2_conv1_rms = C.pipe(df2s, "df2_conv1_rms");
+      k_df2_kv_ctx = C.pipe(df2s, "df2_kv_ctx");
+      k_df2_qkv_rope = C.pipe(df2s, "df2_qkv_rope");
+      k_df2_attn = C.pipe(df2s, "df2_attn");
+      k_df2_attn_split = C.pipe(df2s, "df2_attn_split");
+      k_df2_attn_reduce = C.pipe(df2s, "df2_attn_reduce");
+      if (df2_has_sel) {
+        k_df2_topk16_p1 = C.pipe(df2s, "df2_topk16_p1");
+        k_df2_topk16_p2 = C.pipe(df2s, "df2_topk16_p2");
+        k_df2_select = C.pipe(df2s, "df2_select");
+      }
+      k_mm_w4g64_epi3 = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "64"}, {"EPI", "3"}}));
+      k_mm_w4g128_epi3 = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "128"}, {"EPI", "3"}}));
+      k_mm_w8g64_epi3 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "64"}, {"EPI", "3"}}));
+      k_mm_w8g128_epi3 = mm2pipe(with(b16, {{"WBITS", "8"}, {"GS", "128"}, {"EPI", "3"}}));
+      const size_t n_taps = df2_target_layers.size();
+      const size_t B = df2_block;
+      df2_gpu_acc = C.buf(std::max<size_t>(128, size_t(4u + MAXM) * 4u));
+      df2_acc_ev = [C.dev newSharedEvent];
+      df2_taps = C.buf(n_taps * size_t(MP) * H * 4);
+      df2_taps_frag = C.buf(size_t((MP + 15) / 16 * 16) * n_taps * H * 2);
+      df2_ctx_h = C.buf(size_t(MP) * H * 4);
+      df2_frag = C.buf(size_t((MP + 15) / 16 * 16) * H * 2);
+      df2_kv_ctx = C.buf(size_t(MP) * 2u * df2_nkv * df2_hd * 4);
+      for (uint32_t l = 0; l < df2_nL; l++) df2_kv_ctx_l.push_back(C.buf(size_t(MAXM) * 2u * df2_nkv * df2_hd * 4));  // per layer, for overlapped commits
+      df2_ids = C.buf(B * 4);
+      df2_h = C.buf(B * H * 4);
+      df2_h_norm = C.buf(B * H * 4);
+      df2_dyn = C.buf(B * (4u * (H / df2_conv_gs)) * 4);
+      df2_qkv = C.buf(B * (df2_nh + 2u * df2_nkv) * df2_hd * 4);
+      df2_Q = C.buf(B * df2_nh * df2_hd * 4);
+      df2_K_blk = C.buf(B * df2_nkv * df2_hd * 2);
+      df2_V_blk = C.buf(B * df2_nkv * df2_hd * 2);
+      df2_o_frag = C.buf(16u * df2_nh * df2_hd * 2);
+      df2_o_out = C.buf(B * H * 4);
+      df2_gu_frag = C.buf(16u * df2_I * 2);
+      df2_dn_out = C.buf(B * H * 4);
+      df2_apart = C.buf(B * df2_nh * 8u * 130u * 4);
+      df2_tmp = C.buf(B * 2u * df2_I * 4);
+      if (df2_has_sel) {
+        df2_hsel = C.buf(B * 256u * 4);
+        df2_pv = C.buf(B * 64u * 16u * 4);
+        df2_pi = C.buf(B * 64u * 16u * 4);
+        df2_tv = C.buf(B * 16u * 4);
+        df2_ti = C.buf(B * 16u * 4);
+        df2_sel_dbg = C.buf(B * 17u * 4);
+        df2_bias = C.buf(size_t(vocab) * 4);
+        memset(df2_bias.contents, 0, size_t(vocab) * 4);
+      }
+      // Df2Sched's built-in prior is an M5 Ultra (verify 8.3 ms at 1 row, 13.0 at 8; price lam 0.2 tok/ms). On Apple9 a
+      // verify costs about 19.2 / 35.3 ms and decoding runs near 0.09 tok/ms; start there, so the first rounds of a reply
+      // are not drafted too short while the estimates converge.
+      if (apple9_mma) {
+        df2_sched.sw = df2_sched.sx = df2_sched.sy = df2_sched.sxx = df2_sched.sxy = 0;
+        df2_sched.observe(1, 19.2, 3.0);
+        df2_sched.observe(8, 35.3, 3.0);
+        df2_sched.lam = 0.09;
+      }
+      fprintf(stderr, "dankattn: DFlash2 overlay loaded (%uL, B=%u, W=%u, %zu taps, sel=%d, draft_head=%s)\n",
+              df2_nL, df2_block, df2_window, n_taps, int(df2_has_sel), has_sub_head ? "sub" : (has_draft_head ? "w4" : "lm_head"));
+    }
+  }
+  if (C.track) {
+    if (mtl4 && mtl4->enabled) {
+      mtl4->add_buffers(C.made);
+      if (!share && mtl4->own_rs) {
+        residency.start({mtl4->own_rs}, getenv("DANKATTN_RESIDENCY_MS") ? atoll(getenv("DANKATTN_RESIDENCY_MS")) : 1000);
+      }
+    }
+    if (want_state_rs) {
+      // this conversation's state and scratch: kept wired the same way as the weights
+      MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
+      d.label = @"dankattn-state";
+      NSError* e = nil;
+      id<MTLResidencySet> ss = [C.dev newResidencySetWithDescriptor:d error:&e];
+      if (!ss) mtl::die("residency set", e);
+      for (id<MTLBuffer> b : C.made) [ss addAllocation:b];
+      [ss commit];
+      [ss requestResidency];
+      [C.q addResidencySet:ss];
+      residency.start({ss}, getenv("DANKATTN_RESIDENCY_MS") ? atoll(getenv("DANKATTN_RESIDENCY_MS")) : 1000);
+    }
+    C.track = false;
+    C.made.clear();
+  }
+  if (mtl4 && apple9_mma && !getenv("DANKATTN_MTL4")) mtl4->enabled = false;
+  reset();
+  double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  fprintf(stderr, "dankattn: mapped %.1f GB in %zu files, %u layers, cap %u tokens, ready in %.1fs (kernels: %s)\n", total / 1e9,
+          files.size(), nL, cap, secs, kdir.c_str());
+  mtl::check_wired_limit(total + C.allocated, C.dev);
+}
+
+void Model::reset() {
+  sync_copies();  // the host memsets below must not race a checkpoint copy still reading the state
+  for (auto& c : ckpts) ckpt_pool.push_back(c.blob);
+  ckpts.clear();
+  pos = 0;
+  mtp_pos = 0;
+  mtp_synced = false;
+  df2_ctx_pos = 0;
+  df2_synced = false;
+  conv_par = ple_par = 0;
+  history.clear();
+  lk.clear_all();  // vspans stay: they describe the current request's prompt (set_vision), not the cache
+  for (auto& l : L) {
+    if (l.S) memset(l.S.contents, 0, l.S.length);
+    if (l.convh) memset(l.convh.contents, 0, l.convh.length);
+    if (l.plehist) memset(l.plehist.contents, 0, l.plehist.length);
+  }
+}
+
+// MmArgs is shared with engine/hy4/hy4.mm via engine/mm_args.h (matches engine/kernels/mm2.metal).
+
+void Model::mm(Rec& rc, const char* tag, const Lin& w, id<MTLBuffer> X, id<MTLBuffer> Y, uint32_t M,
+               uint32_t slots_max, uint32_t xstride, uint32_t ystride, id<MTLComputePipelineState> pipe,
+               uint32_t ldx, float xdiv, bool barrier, int epi, id<MTLBuffer> e0, id<MTLBuffer> e1, id<MTLBuffer> e2,
+               uint32_t epiR) {
+  if (count_bytes && !slots_max) {
+    const double b = double(w.N) * w.K * w.bits / 8 + double(w.N) * (w.K / w.gs) * 2;
+    dense_bytes += b;
+    bytes_by_tag[tag] += b;
+  }
+  if (use_mmp && !slots_max && M > MAXM && M >= mmp_min && (!pipe || epi) && epi <= 2) {
+    // prefill: weights unpacked once per mmp_ch * 16 rows; MMP_FAST=1 skips split-K replay
+    static const bool pf_fast = !(getenv("DANKATTN_PF_FAST") && atoi(getenv("DANKATTN_PF_FAST")) == 0);
+    static const bool pf_i8 = !(getenv("DANKATTN_PF_I8") && atoi(getenv("DANKATTN_PF_I8")) == 0);
+    const bool fast_ok = pf_fast || (w.sgs == 1 && w.ksplit == 1);
+    const bool nf2 = fast_ok && (w.N / 32) % 2 == 0;
+    const bool use_i8 = pf_i8 && fast_ok && attn_mma && (w.bits == 8 || w.bits == 4) && (w.gs == 64 || w.gs == 128);
+    if (use_i8) {
+      struct { uint32_t M, K; } qa{M, w.K};
+      id<MTLComputeCommandEncoder> qe = rc.op("frag_q8", barrier);
+      [qe setComputePipelineState:k_frag_q8[w.gs == 64]];
+      [qe setBuffer:X offset:0 atIndex:0];
+      [qe setBuffer:x_i8 offset:0 atIndex:1];
+      [qe setBuffer:x_sc offset:0 atIndex:2];
+      [qe setBytes:&qa length:sizeof qa atIndex:3];
+      [qe dispatchThreadgroups:MTLSizeMake(w.K / w.gs, (M + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+    id<MTLComputeCommandEncoder> e = rc.op(tag, use_i8 ? true : barrier);
+    MmArgs a{w.N, w.K, M, w.ksplit, 0, 0, xstride, 0, ystride, w.sgs, ldx, xdiv, 0, epiR, H, HC};
+    id<MTLComputePipelineState> mp = (use_i8 ? k_mmp_i8 : nf2 ? k_mmp_nf2 : fast_ok ? k_mmp_nf1f : k_mmp)[w.bits == 4][w.gs == 64][epi];
+    [e setComputePipelineState:mp];
+    [e setBuffer:w.w offset:w.woff atIndex:0];
+    [e setBuffer:w.s offset:w.soff atIndex:1];
+    [e setBuffer:(use_i8 ? x_i8 : X) offset:0 atIndex:2];
+    [e setBuffer:(use_i8 ? x_sc : part) offset:0 atIndex:3];
+    [e setBuffer:Y offset:0 atIndex:4];
+    [e setBytes:&a length:sizeof a atIndex:5];
+    [e setBuffer:slots offset:0 atIndex:6];
+    [e setBuffer:nslots offset:0 atIndex:7];
+    [e setBuffer:counters offset:0 atIndex:8];
+    [e setBuffer:(e0 ? e0 : part) offset:0 atIndex:9];
+    [e setBuffer:(e1 ? e1 : part) offset:0 atIndex:10];
+    [e setBuffer:(e2 ? e2 : part) offset:0 atIndex:11];
+    [e dispatchThreadgroups:MTLSizeMake((use_i8 || nf2) ? ((w.N / 32 + 1) / 2) : (w.N / 32), (M + 16 * mmp_ch - 1) / (16 * mmp_ch), 1) threadsPerThreadgroup:MTLSizeMake(32 * mmp_ch, 1, 1)];
+    return;
+  }
+  static const int sm_mode = getenv("DANKATTN_MM_SM") ? atoi(getenv("DANKATTN_MM_SM")) : 1;
+  // Shapes measured faster on mm_sm than mm2 in the decode chain (M5 Ultra, 2026-12-05, steps of 1-4 rows, kv8):
+  // Qwen4-35B-A3B HC down (EPI 1, 288 x 8192) at ksplit 4 x 8 simdgroups and moe.in (1312 x 2048) at mm_sm's
+  // narrow pick (ksplit 1). Big GPUs only (not measured on the MacBook). DANKATTN_SM_TAB=0 turns the table off.
+  static const bool sm_tab_on = !(getenv("DANKATTN_SM_TAB") && atoi(getenv("DANKATTN_SM_TAB")) == 0);
+  static const uint32_t sm_tab[][5] = {  // {N, K, epi, ksplit, sgs}
+      {288, 8192, 1, 4, 8},
+      {1312, 2048, 0, 1, 16},
+  };
+  const uint32_t* sm_row = nullptr;
+  if (sm_tab_on && big_gpu)
+    for (auto& t : sm_tab)
+      if (t[0] == w.N && t[1] == w.K && t[2] == uint32_t(epi)) sm_row = t;
+  const bool sm_shape = (sm_mode >= 1 && (epi == 2 || (w.N <= 2048 && w.K <= 512))) ||
+                        (sm_mode >= 2 && (epi == 1 || w.N <= 1536)) || (sm_mode >= 1 && sm_row);
+  const bool do_pf_chk = pf_mm && pf.bytes && pf_mb && !slots_max;
+  if (sm_mode > 0 && sm_shape && !slots_max && M <= MAXM && w.bits == 8 && (w.gs == 64 || w.gs == 128) &&
+      !pipe && epi <= 2 && (epi != 2 || HC == 4) && !do_pf_chk) {
+    uint32_t s_sgs = w.sgs, s_ks = w.ksplit;
+    const uint32_t G = w.K / w.gs;
+    if (sm_row && G % (sm_row[3] * sm_row[4]) == 0) {
+      s_ks = sm_row[3];
+      s_sgs = sm_row[4];
+    } else if (epi == 1 && G % 4u == 0) {
+      s_ks = 4u;
+      s_sgs = std::min(16u, G / s_ks);
+      while (s_sgs > 1 && (G / s_ks) % s_sgs != 0) s_sgs--;
+    } else if (epi == 0 && w.N <= 1536) {
+      s_ks = 1u;
+      s_sgs = std::min(16u, G);
+      while (s_sgs > 1 && G % s_sgs != 0) s_sgs--;
+    }
+    if (s_sgs <= 16) {
+      // two rows per threadgroup from M = 4 (measured faster than one: the weights are read once per two rows)
+      const uint32_t sm_rb = M >= 4 ? 2u : 1u;
+      id<MTLComputePipelineState> sp = (sm_rb == 2 ? g_mm_sm2 : k_mm_sm)[w.gs == 64][epi];
+      id<MTLBuffer> smw = w.w;  // mm_sm reads the pack's weight layout, not the W8D one
+      size_t smoff = w.woff;
+      if (const auto o = g_w8d_orig.find((__bridge const void*)w.w); o != g_w8d_orig.end()) { smw = o->second.first; smoff = o->second.second; }
+      uint32_t nft = 1;
+      while (s_sgs * nft < 4 && (w.N / 32) % (nft * 2) == 0 && s_sgs * nft * 2 <= 16) nft *= 2;
+      MmArgs a{w.N, w.K, M, s_ks, 0, 0, xstride, 0, ystride, s_sgs, ldx, xdiv, 0, epiR, H, HC};
+      id<MTLComputeCommandEncoder> e = rc.op(tag, barrier);
+      const bool use_baked = mtl4 && mtl4->enabled && e == (id<MTLComputeCommandEncoder>)mtl4->proxy;
+      if (use_baked) {
+        [e setComputePipelineState:sp];
+        const id<MTLBuffer> bufs[16] = {
+          smw, w.s, X, part, Y, nil, slots, nslots, counters,
+          (e0 ? e0 : part), (e1 ? e1 : part), (e2 ? e2 : part),
+          tile_rows, pf_sink, pf_sink, rmask
+        };
+        const NSUInteger offs[16] = {
+          smoff, w.soff, 0, 0, 0, 0, 0, 0, 0,
+          0, 0, 0, 0, 0, 0, 0
+        };
+        mtl4->bind_baked(bufs, offs, 16u, 5u, &a, sizeof(a));
+      } else {
+        [e setComputePipelineState:sp];
+        [e setBuffer:smw offset:smoff atIndex:0];
+        [e setBuffer:w.s offset:w.soff atIndex:1];
+        [e setBuffer:X offset:0 atIndex:2];
+        [e setBuffer:part offset:0 atIndex:3];
+        [e setBuffer:Y offset:0 atIndex:4];
+        [e setBytes:&a length:sizeof a atIndex:5];
+        [e setBuffer:counters offset:0 atIndex:8];
+        [e setBuffer:(e0 ? e0 : part) offset:0 atIndex:9];
+        [e setBuffer:(e1 ? e1 : part) offset:0 atIndex:10];
+        [e setBuffer:(e2 ? e2 : part) offset:0 atIndex:11];
+      }
+      [e dispatchThreadgroups:MTLSizeMake(w.N / 32 / nft, s_ks, (M + sm_rb - 1) / sm_rb)
+         threadsPerThreadgroup:MTLSizeMake(32 * s_sgs * nft, 1, 1)];
+      return;
+    }
+  }
+  id<MTLComputeCommandEncoder> e = rc.op(tag, barrier);
+  if (epi) {
+    const int gi = w.gs == 64 ? 1 : 0;
+    pipe = epi == 1 ? k_epi1[w.bits == 4][gi] : epi == 2 ? k_epi2[w.bits == 4][gi] : gather_mode ? k_epi3_ga[w.bits == 8][gi] : k_epi3[w.bits == 8][gi];
+  } else if (gather_mode && slots_max && !pipe) {
+    pipe = k_grp_ga[w.bits == 8][w.gs == 64];
+  }
+  id<MTLComputePipelineState> p =
+      pipe ? pipe
+      : slots_max ? (w.bits == 8 ? (w.gs == 64 ? k_mm_w8g64_grp : k_mm_w8g128_grp) : (w.gs == 64 ? k_mm_w4g64_grp : k_mm_w4g128_grp))
+      : w.bits == 4 ? (w.gs == 64 ? k_mm_w4g64 : k_mm_w4g128)
+                    : (w.gs == 64 ? k_mm_w8g64 : k_mm_w8g128);
+  const uint32_t RB = slots_max ? 1 : (M + 15) / 16;
+  // a decode/verify step past 16 rows: tiles of 16 rows share each weight read (TILES variants)
+  const uint32_t T = (M > 16 && M <= MAXM && !(red2 && w.ksplit > 1 && !slots_max)) ? tiles_for(M) : 1;
+  if (T > 1) {
+    auto it = mm2_tiled.find((__bridge void*)p);
+    if (it == mm2_tiled.end()) mtl::die("mm: no TILES variant of this mm2 pipeline");
+    p = it->second[T == 2 ? 0 : 1];
+  }
+  const uint32_t NZ = slots_max ? slots_max : (RB + T - 1) / T;  // threadgroups along z
+  MmArgs a{w.N, w.K, M, w.ksplit, 0, 0, xstride, w.ksplit * M * w.N, ystride, w.sgs, ldx, xdiv,
+           slots_max ? M * w.N : RB * 16 * w.N, epiR, H, HC};
+  if (slots_max) {
+    a.wstride = uint32_t(size_t(w.N) * w.K * w.bits / 8 / 16);
+    a.sstride = uint32_t(size_t(w.N) * (w.K / w.gs));
+  }
+  const bool two = red2 && w.ksplit > 1 && !slots_max;  // split partials joined by a second dispatch
+  if (two) a.red = 1;
+  if (slots_max && rmask_on && !gather_mode && !pipe_is_gather(p)) a.rm = 1;
+  auto bind = [&](id<MTLComputeCommandEncoder> e) {
+    [e setComputePipelineState:p];
+    [e setBuffer:w.w offset:w.woff atIndex:0];
+    [e setBuffer:w.s offset:w.soff atIndex:1];
+    [e setBuffer:X offset:0 atIndex:2];
+    [e setBuffer:part offset:0 atIndex:3];
+    [e setBuffer:Y offset:0 atIndex:4];
+    [e setBytes:&a length:sizeof a atIndex:5];
+    [e setBuffer:slots offset:0 atIndex:6];
+    [e setBuffer:nslots offset:0 atIndex:7];
+    [e setBuffer:counters offset:0 atIndex:8];
+    [e setBuffer:(e0 ? e0 : part) offset:0 atIndex:9];
+    [e setBuffer:(e1 ? e1 : part) offset:0 atIndex:10];
+    [e setBuffer:(e2 ? e2 : part) offset:0 atIndex:11];
+    [e setBuffer:tile_rows offset:0 atIndex:12];
+    [e setBuffer:pf_sink offset:0 atIndex:13];
+    [e setBuffer:pf_sink offset:0 atIndex:14];
+    [e setBuffer:rmask offset:0 atIndex:15];
+  };
+  uint32_t nft = 1;
+  const uint32_t nft_cap = (w.sgs == 1) ? 2u : 4u;
+  while (w.sgs * nft < nft_cap && (w.N / 32) % (nft * 2) == 0) nft *= 2;
+  [e setThreadgroupMemoryLength:(w.sgs > 1 ? size_t(T) * w.sgs * nft * 32 * 16 * 4 : 16) atIndex:0];
+  uint32_t pz = 0;
+  const bool do_pf = pf_mm && pf.bytes && pf_mb && !slots_max;
+  if (do_pf) {
+    // ride-along prefetch: extra z layers of this dispatch read the next op's weights
+    const size_t take = std::min(pf.bytes, pf_take ? pf_take : pf_mb), tl = size_t(w.N) * w.ksplit * w.sgs;
+    a.pf_z0 = NZ;
+    a.pf_gx = w.N / 32 / nft;
+    a.pf_gy = w.ksplit;
+    a.pf_tpt = 32 * w.sgs * nft;
+    a.pf_n = uint32_t(take / 16);
+    pz = uint32_t((take / 256 + tl - 1) / tl);
+  }
+  const bool use_baked = mtl4 && mtl4->enabled && e == (id<MTLComputeCommandEncoder>)mtl4->proxy && !do_pf;
+  if (use_baked) {
+    [e setComputePipelineState:p];
+    const id<MTLBuffer> bufs[16] = {
+      w.w, w.s, X, part, Y, nil, slots, nslots, counters,
+      (e0 ? e0 : part), (e1 ? e1 : part), (e2 ? e2 : part),
+      tile_rows, pf_sink, pf_sink, rmask
+    };
+    const NSUInteger offs[16] = {
+      w.woff, w.soff, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0
+    };
+    mtl4->bind_baked(bufs, offs, 16u, 5u, &a, sizeof(a));
+  } else {
+    bind(e);
+    if (do_pf) {
+      const size_t take = std::min(pf.bytes, pf_take ? pf_take : pf_mb);
+      [e setBuffer:pf.b offset:pf.off atIndex:13];
+      [e setBytes:&a length:sizeof a atIndex:5];
+      pf.off += take;
+      pf.bytes -= take;
+    } else {
+      [e setBuffer:pf_sink offset:0 atIndex:13];
+    }
+  }
+  [e dispatchThreadgroups:MTLSizeMake(w.N / 32 / nft, w.ksplit, NZ + pz)
+     threadsPerThreadgroup:MTLSizeMake(32 * w.sgs * nft, 1, 1)];
+  if (two) {
+    a.red = 2;
+    a.pf_z0 = ~0u;
+    e = rc.op(tag, true);
+    bind(e);
+    [e setThreadgroupMemoryLength:16 atIndex:0];
+    [e dispatchThreadgroups:MTLSizeMake((w.N / 32 + 7) / 8, 1, RB) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
+}
+
+void Model::encode_hc_pre(Rec& rc, const Raw& norm, uint32_t M, uint32_t inject, id<MTLBuffer> o, size_t pf_bytes) {
+  const bool pf_hct = (M > MAXM);
+  const uint32_t nt = pf_hct ? 256u : hct;
+  HcArgs ha{M, H, HC, inject, prev_dn_N, R, topk};
+  id<MTLComputeCommandEncoder> e = rc.op("hc_pre");
+  [e setComputePipelineState:(pf_hct ? k_hc_pre_pf : k_hc_pre)];
+  [e setBuffer:h offset:0 atIndex:0];
+  [e setBuffer:(o ? o : h) offset:0 atIndex:1];
+  [e setBuffer:ydn offset:0 atIndex:2];
+  [e setBuffer:norm.b offset:norm.off atIndex:3];
+  [e setBuffer:hn offset:0 atIndex:4];
+  [e setBuffer:hnf offset:0 atIndex:5];
+  [e setBytes:&ha length:sizeof ha atIndex:6];
+  [e setBuffer:yd offset:0 atIndex:7];
+  [e setBuffer:ysh offset:0 atIndex:8];
+  [e setBuffer:topi offset:0 atIndex:9];
+  [e setBuffer:topw offset:0 atIndex:10];
+  [e setBuffer:(inject == 3 ? assign_pos : slot_of) offset:0 atIndex:11];
+  [e setBuffer:sgate offset:0 atIndex:12];
+  if (pf_hct) {
+    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(nt, 1, 1)];
+  } else {
+    [e dispatchThreadgroups:MTLSizeMake(M, HC, 1 + pf_ride(e, M, HC, nt, pf_bytes)) threadsPerThreadgroup:MTLSizeMake(nt, 1, 1)];
+  }
+}
+
+// Hyper-connection read-in: (inject the pending block output into h) -> norm -> down/inject
+// -> up (silu fused into its input load) -> mix -> x. inject: 0 none, 1 rows of o, 2 MoE decode, 3 MoE prefill tiles.
+void Model::hc_block(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, uint32_t M, uint32_t inject,
+                     id<MTLBuffer> o) {
+  // Timing probe (DANKATTN_HC_DUP=pre,dn,up): encode a second, output-identical copy of an HC stage in the chain;
+  // the step-time delta is that stage's in-situ cost. hc_pre's copy runs without inject (h is already
+  // injected, so it rewrites the same hn/hnf); mm.dn/mm.up are pure functions of their inputs.
+  static const std::string dup = getenv("DANKATTN_HC_DUP") ? "," + std::string(getenv("DANKATTN_HC_DUP")) + "," : "";
+  encode_hc_pre(rc, norm, M, inject, o, pf_take);
+  if (!dup.empty() && dup.find(",pre,") != std::string::npos) encode_hc_pre(rc, norm, M, 0, nil, 0);
+  if (fused_layout) {
+    // down: silu(y / HC) frag in the epilogue; up (streams interleaved): the mix in the epilogue
+    mm(rc, "mm.dn", dn, hnf, ydn, M, 0, 0, 0, nil, 0, float(HC), true, 1, df, nil, nil, R);
+    if (!dup.empty() && dup.find(",dn,") != std::string::npos) mm(rc, "mm.dn", dn, hnf, ydn, M, 0, 0, 0, nil, 0, float(HC), true, 1, df, nil, nil, R);
+    prev_dn_N = dn.N;
+    mm(rc, "mm.up", up, df, ymw, M, 0, 0, 0, nil, 0, 1.0f, true, 2, xf, hn, x, 0);
+    if (!dup.empty() && dup.find(",up,") != std::string::npos) mm(rc, "mm.up", up, df, ymw, M, 0, 0, 0, nil, 0, 1.0f, true, 2, xf, hn, x, 0);
+    return;
+  }
+  mm(rc, "mm.dn", dn, hnf, ydn, M);
+  prev_dn_N = dn.N;
+  MidArgs ma{M, 1, dn.N, R, HC, 0};
+  id<MTLComputeCommandEncoder> e = rc.op("hc_mid");
+  [e setComputePipelineState:k_hc_mid];
+  [e setBuffer:ydn offset:0 atIndex:0];
+  [e setBuffer:df offset:0 atIndex:1];
+  [e setBuffer:inj offset:0 atIndex:2];
+  [e setBytes:&ma length:sizeof ma atIndex:3];
+  [e dispatchThreads:MTLSizeMake(R, M, 1) threadsPerThreadgroup:MTLSizeMake(R, 1, 1)];
+  mm(rc, "mm.up", up, df, ymw, M);
+  MixArgs xa{M, 1, H, HC};
+  e = rc.op("hc_mix");
+  [e setComputePipelineState:k_hc_mix];
+  [e setBuffer:ymw offset:0 atIndex:0];
+  [e setBuffer:hn offset:0 atIndex:1];
+  [e setBuffer:x offset:0 atIndex:2];
+  [e setBuffer:xf offset:0 atIndex:3];
+  [e setBytes:&xa length:sizeof xa atIndex:4];
+  [e dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void rope_rows(double theta, uint32_t rot, const std::vector<uint32_t>& positions, float* out) {
+  // out: [M][rot] cos then [M][rot] sin; angles from exact integer positions in f64
+  const size_t M = positions.size();
+  for (size_t r = 0; r < M; r++)
+    for (uint32_t i = 0; i < rot; i++) {
+      const double inv = 1.0 / std::pow(theta, double(2 * (i % (rot / 2))) / double(rot));
+      const double ang = double(positions[r]) * inv;
+      out[r * rot + i] = float(std::cos(ang));
+      out[(M + r) * rot + i] = float(std::sin(ang));
+    }
+}
+
+// Interleaved MRoPE (HF Qwen4 recomposition_frequencies): frequency j of the rot / 2 takes the H position
+// when j % 3 == 1 and j < 3 * sec[1], W when j % 3 == 2 and j < 3 * sec[2], else T. With t = h = w this is
+// rope_rows exactly, so text rows of an image conversation get the same bits as without images.
+static void rope_rows3(double theta, uint32_t rot, const uint32_t sec[3], const std::vector<std::array<uint32_t, 3>>& p,
+                       float* out) {
+  const size_t M = p.size();
+  const uint32_t half = rot / 2;
+  for (size_t r = 0; r < M; r++)
+    for (uint32_t i = 0; i < rot; i++) {
+      const uint32_t j = i % half;
+      const int d = (j % 3 == 1 && j < 3 * sec[1]) ? 1 : (j % 3 == 2 && j < 3 * sec[2]) ? 2 : 0;
+      const double inv = 1.0 / std::pow(theta, double(2 * j) / double(rot));
+      const double ang = double(p[r][d]) * inv;
+      out[r * rot + i] = float(std::cos(ang));
+      out[(M + r) * rot + i] = float(std::sin(ang));
+    }
+}
+
+#include "step.inc"
+#include "vision.inc"
+

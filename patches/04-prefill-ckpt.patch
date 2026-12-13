@@ -1,0 +1,33 @@
+diff --git a/engine/step.inc b/engine/step.inc
+index aaf0c0c..89a6dda 100644
+--- a/engine/step.inc
++++ b/engine/step.inc
+@@ -1523,10 +1523,15 @@ void Model::save_ckpt() {
+   for (size_t bp : branch_pts)
+     if (c.pos <= bp && bp < size_t(c.pos) + CKPT) c.pinned = ++pin_tick;
+   ckpts.push_back(c);
+-  // keep the ckpt_keep newest (8), plus every ckpt_far (8192) tokens further back (~120 MB each)
++  // keep the ckpt_keep newest (8), plus every ckpt_far (8192) tokens further back (~120 MB each).
++  // Off-grid checkpoints are prompt ends (generate): only the two newest are kept, whatever their pin.
+   std::vector<Checkpoint> kept;
++  size_t ends = 0;
++  for (auto& k : ckpts) ends += k.pos % CKPT != 0;
+   for (size_t i = 0; i < ckpts.size(); i++) {
+-    if (i + ckpt_keep >= ckpts.size() || ckpts[i].pos % ckpt_far == 0 || ckpts[i].pinned) kept.push_back(ckpts[i]);
++    const bool end = ckpts[i].pos % CKPT != 0, old_end = end && ends > 2;
++    if (old_end) ends--;
++    if (!old_end && (end || i + ckpt_keep >= ckpts.size() || ckpts[i].pos % ckpt_far == 0 || ckpts[i].pinned)) kept.push_back(ckpts[i]);
+     else ckpt_pool.push_back(ckpts[i].blob);
+   }
+   ckpts.swap(kept);
+@@ -2384,6 +2389,10 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new,
+   } else {
+     x = feed(suffix, spec, st);
+   }
++  // Checkpoint the end of the prompt. A client that sends the reply back without its reasoning diverges exactly
++  // here; without this it falls back to the last 4096 boundary and prefills up to 4095 tokens again.
++  static const bool end_ckpt = !(getenv("DANKATTN_END_CKPT") && atoi(getenv("DANKATTN_END_CKPT")) == 0);
++  if (end_ckpt && pos >= CKPT && pos % CKPT != 0 && ckpt_below(pos) != pos) save_ckpt();
+   if (getenv("DANKATTN_PFT"))
+     fprintf(stderr, "prefill: setup %.0f ms; %zu tokens, wall %.0f ms, GPU %.0f ms, host prep %.0f ms, encode %.0f ms\n",
+             std::chrono::duration<double, std::milli>(tf0 - tg0).count(), suffix.size(),

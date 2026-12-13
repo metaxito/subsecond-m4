@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ENGINE="$ROOT/build/dankattn"
+SERVER="$ROOT/server/dankattn_server.py"
+VENV_PY="$ROOT/.venv/bin/python"
+
+PORT="${PORT:-8080}"
+PACK="${PACK:-$HOME/models/pack-qwen4-35b-w4g64}"
+MODEL_ID="${MODEL_ID:-qwen4-35b-a3b}"
+CAP="${CAP:-65536}"
+PCACHE="${PCACHE:-$HOME/Library/Caches/subsecond-m4-v1/pcache}"
+PCACHE_GB="${PCACHE_GB:-12}"
+THINK_BUDGET="${THINK_BUDGET:-8192}"
+
+EXTRA_ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --port) PORT="$2"; shift 2 ;;
+    --port=*) PORT="${1#*=}"; shift ;;
+    --pack) PACK="$2"; shift 2 ;;
+    --pack=*) PACK="${1#*=}"; shift ;;
+    --model-id) MODEL_ID="$2"; shift 2 ;;
+    --model-id=*) MODEL_ID="${1#*=}"; shift ;;
+    --cap) CAP="$2"; shift 2 ;;
+    --cap=*) CAP="${1#*=}"; shift ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: subsecond-m4-v1 [--port PORT] [--pack PATH] [--model-id ID] [--cap TOKENS] [extra dankattn_server.py args...]
+
+Environment overrides:
+  PORT          Server port (default: 8080)
+  PACK          Model pack directory (default: ~/models/pack-qwen4-35b-w4g64)
+  MODEL_ID      Model id exposed at /v1/models (default: qwen4-35b-a3b)
+  CAP           Context capacity in tokens (default: 65536)
+  PCACHE        SSD prefix cache directory (default: ~/Library/Caches/subsecond-m4-v1/pcache; 0 = off)
+  PCACHE_GB     SSD prefix cache size limit in GB (default: 12)
+  THINK_BUDGET  Thinking tokens per reply before the server closes the thought (default: 8192; 0 = no cap)
+EOF
+      exit 0 ;;
+    *) EXTRA_ARGS+=("$1"); shift ;;
+  esac
+done
+
+if [[ ! -x "$ENGINE" ]]; then
+  echo "error: engine binary not found at $ENGINE (run 'sh build.sh' first)" >&2
+  exit 1
+fi
+if [[ ! -f "$PACK/manifest.json" ]]; then
+  echo "error: model pack not found at $PACK (download Dankpaws/Qwen4-35B-A3B-DankAttn or pass --pack)" >&2
+  exit 1
+fi
+
+if [[ -n "${PYTHON:-}" ]]; then
+  PY="$PYTHON"
+elif [[ -x "$VENV_PY" ]]; then
+  PY="$VENV_PY"
+else
+  PY="python3"
+fi
+
+unset DANKATTN_ROOT
+if [[ "$PCACHE" != "0" ]]; then
+  mkdir -p "$PCACHE"
+fi
+export DANKATTN_PCACHE="$PCACHE"
+export DANKATTN_PCACHE_GB="$PCACHE_GB"
+export DANKATTN_THINK_BUDGET="$THINK_BUDGET"
+export DANKATTN_DRAFTER=dflash2
+export DANKATTN_LK=1
+export DANKATTN_VISION=0
+export DANKATTN_ALLOW_M4_MMP=1
+export DANKATTN_PF_FAST=1
+export DANKATTN_SPIN=1
+
+echo "subsecond-m4-v1: base_url=http://127.0.0.1:${PORT}/v1 model=${MODEL_ID}"
+
+cd "$ROOT"
+exec "$PY" "$SERVER" \
+  --pack "$PACK" \
+  --engine "$ENGINE" \
+  --port "$PORT" \
+  --cap "$CAP" \
+  --model-id "$MODEL_ID" \
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

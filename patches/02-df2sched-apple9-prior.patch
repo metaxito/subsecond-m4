@@ -1,0 +1,23 @@
+Df2Sched starting prior for Apple9: verify 19.2 ms @1 row / 35.3 ms @8, lam 0.09 tok/ms (built-in prior is an M5 Ultra).
+Own design. Applies on v008. Draft-length policy only; output unchanged.
+
+diff --git a/engine/model.mm b/engine/model.mm
+index 509f67b..71d8df5 100644
+--- a/engine/model.mm
++++ b/engine/model.mm
+@@ -954,6 +954,15 @@ static void w8d_repack(Lin& l, mtl::Ctx& C) {
+         df2_ti = C.buf(B * 16u * 4);
+         df2_sel_dbg = C.buf(B * 17u * 4);
+       }
++      // Df2Sched's built-in prior is an M5 Ultra (verify 8.3 ms at 1 row, 13.0 at 8; price lam 0.2 tok/ms). On Apple9 a
++      // verify costs about 19.2 / 35.3 ms and decoding runs near 0.09 tok/ms; start there, so the first rounds of a reply
++      // are not drafted too short while the estimates converge.
++      if (apple9_mma) {
++        df2_sched.sw = df2_sched.sx = df2_sched.sy = df2_sched.sxx = df2_sched.sxy = 0;
++        df2_sched.observe(1, 19.2, 3.0);
++        df2_sched.observe(8, 35.3, 3.0);
++        df2_sched.lam = 0.09;
++      }
+       fprintf(stderr, "dankattn: DFlash2 overlay loaded (%uL, B=%u, W=%u, %zu taps, sel=%d, draft_head=%s)\n",
+               df2_nL, df2_block, df2_window, n_taps, int(df2_has_sel), has_sub_head ? "sub" : (has_draft_head ? "w4" : "lm_head"));
+     }

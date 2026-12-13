@@ -1,0 +1,108 @@
+Drafter applies the request's frequency/presence penalty to its candidate scores (drafts only; output unchanged).
+
+diff --git a/engine/kernels/df2.metal b/engine/kernels/df2.metal
+index 9f1d1e5..6bb1a14 100644
+--- a/engine/kernels/df2.metal
++++ b/engine/kernels/df2.metal
+@@ -673,6 +673,7 @@ kernel void df2_select(device const float* unary [[buffer(0)]],
+                        constant Df2SelArgs& a [[buffer(6)]],
+                        device float* sel_dbg [[buffer(7)]],  // [p][17]: 16 selector scores, then the pick
+                        device const uint* gpu_acc [[buffer(8)]],
++                       device const float* bias [[buffer(9)]],  // per token id: the request's penalty on its logit
+                        uint tid [[thread_index_in_threadgroup]]) {
+   // 8 simdgroups process 8 candidates in parallel (2 iterations for 16 candidates); each lane handles 8 dims via bfloat4.
+   const uint sg = tid >> 5;
+@@ -699,7 +700,7 @@ kernel void df2_select(device const float* unary [[buffer(0)]],
+       if (lane == 0u) {
+         float sc = unary[size_t(p) * 16u + k] + prod;
+         if (a.softcap > 0.0f) sc = tanh(sc * inv_cap) * a.softcap;
+-        scores[k] = sc;
++        scores[k] = sc - bias[cid] / a.scale;  // the pick scales the score back up by a.scale
+       }
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+diff --git a/engine/model.h b/engine/model.h
+index 435065a..d2b1643 100644
+--- a/engine/model.h
++++ b/engine/model.h
+@@ -335,6 +335,7 @@ struct Model {
+       df2_K_blk = nil, df2_V_blk = nil, df2_o_frag = nil, df2_o_out = nil, df2_gu_frag = nil,
+       df2_dn_out = nil, df2_apart = nil, df2_tmp = nil, df2_hsel = nil, df2_pv = nil, df2_pi = nil,
+       df2_tv = nil, df2_ti = nil, df2_sel_dbg = nil;
++  id<MTLBuffer> df2_bias = nil;  // [vocab] drafter penalty, all zero unless a request with penalties sets it
+   id<MTLSharedEvent> df2_acc_ev = nil;
+   uint64_t df2_acc_val = 0;
+   Df2Sched df2_sched;
+diff --git a/engine/model.mm b/engine/model.mm
+index 71d8df5..3e11a88 100644
+--- a/engine/model.mm
++++ b/engine/model.mm
+@@ -953,6 +953,8 @@ static void w8d_repack(Lin& l, mtl::Ctx& C) {
+         df2_tv = C.buf(B * 16u * 4);
+         df2_ti = C.buf(B * 16u * 4);
+         df2_sel_dbg = C.buf(B * 17u * 4);
++        df2_bias = C.buf(size_t(vocab) * 4);
++        memset(df2_bias.contents, 0, size_t(vocab) * 4);
+       }
+       // Df2Sched's built-in prior is an M5 Ultra (verify 8.3 ms at 1 row, 13.0 at 8; price lam 0.2 tok/ms). On Apple9 a
+       // verify costs about 19.2 / 35.3 ms and decoding runs near 0.09 tok/ms; start there, so the first rounds of a reply
+diff --git a/engine/serve.inc b/engine/serve.inc
+index b1899ff..16fd1f5 100644
+--- a/engine/serve.inc
++++ b/engine/serve.inc
+@@ -209,7 +209,25 @@ struct ServeHook : qwen::ExactHook {
+   const Req& q;
+   qwen::Model& m;
+   std::vector<std::pair<float, std::vector<std::pair<uint32_t, float>>>> lps;
+-  ServeHook(dankattn::sched::Inbox& in_, const Req& q_, qwen::Model& m_) : in(in_), q(q_), m(m_) { constrained = q.flags & 64u; }
++  std::vector<uint32_t> biased;  // tokens with a nonzero entry in m.df2_bias
++  ServeHook(dankattn::sched::Inbox& in_, const Req& q_, qwen::Model& m_) : in(in_), q(q_), m(m_) {
++    constrained = q.flags & 64u;
++    for (const auto& [t, cnt] : q.seen_counts) bias_draft(t);
++  }
++  ~ServeHook() override {
++    for (uint32_t t : biased) ((float*)m.df2_bias.contents)[t] = 0.0f;
++  }
++  // The drafter guesses with the request's frequency and presence penalty, or its guesses miss more the longer the
++  // reply gets. Only drafts change: every token is still sampled from the target's own logits. DANKATTN_DF2_PEN=0: off.
++  void bias_draft(uint32_t t) {
++    static const bool on = !(getenv("DANKATTN_DF2_PEN") && atoi(getenv("DANKATTN_DF2_PEN")) == 0);
++    if (!on || !m.df2_bias || t >= m.vocab || !(q.flags & 256u) || (q.freq_pen == 0.0f && q.pres_pen == 0.0f)) return;
++    const auto it = q.seen_counts.find(t);
++    if (it == q.seen_counts.end()) return;
++    float& b = ((float*)m.df2_bias.contents)[t];
++    if (b == 0.0f) biased.push_back(t);
++    b = q.freq_pen * float(it->second) + q.pres_pen;
++  }
+   bool ctrl(bool& is_ff, std::vector<uint32_t>& ids) override {
+     if (!constrained) { is_ff = false; ids.clear(); return !q.cancel; }
+     return in.pop_ctrl(q.rid, q.cancel, is_ff, ids);
+@@ -225,7 +243,10 @@ struct ServeHook : qwen::ExactHook {
+     float lp = 0.0f;
+     std::vector<std::pair<uint32_t, float>> tops;
+     const uint32_t t = dankattn::sched::sample_row_exact(q, gpu_sampler(), m.C, lg, off, m.vocab, allow, 0.0f, pos, lp, tops, m.mtl4);
+-    if (q.flags & 256u) q.seen_counts[t]++;
++    if (q.flags & 256u) {
++      q.seen_counts[t]++;
++      bias_draft(t);
++    }
+     lps[row] = {lp, std::move(tops)};
+     return t;
+   }
+diff --git a/engine/step.inc b/engine/step.inc
+index 89a6dda..ff3a350 100644
+--- a/engine/step.inc
++++ b/engine/step.inc
+@@ -2184,9 +2184,9 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
+         gamma, anchor_tok, df2_ctx_pos + pos_off + 1u, uint32_t(sample_seed), uint32_t(sample_seed >> 32), inv_t, df2_softcap, coupled, sel_scale, use_acc};
+     e = rc.op("df2.sel");
+     {
+-      const id<MTLBuffer> bufs[9] = {df2_tv, df2_ti, df2_hsel, df2_sel_pred_cb.b, df2_sel_succ_cb.b, amax_i, nil, df2_sel_dbg, acc_buf};
+-      const NSUInteger offs[9] = {0, 0, 0, df2_sel_pred_cb.off, df2_sel_succ_cb.off, 0, 0, 0, 0};
+-      bind_df2(e, k_df2_select, bufs, offs, 9u, 6u, &sa, sizeof sa);
++      const id<MTLBuffer> bufs[10] = {df2_tv, df2_ti, df2_hsel, df2_sel_pred_cb.b, df2_sel_succ_cb.b, amax_i, nil, df2_sel_dbg, acc_buf, df2_bias};
++      const NSUInteger offs[10] = {0, 0, 0, df2_sel_pred_cb.off, df2_sel_succ_cb.off, 0, 0, 0, 0, 0};
++      bind_df2(e, k_df2_select, bufs, offs, 10u, 6u, &sa, sizeof sa);
+     }
+     [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+     return;

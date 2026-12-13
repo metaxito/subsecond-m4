@@ -1,0 +1,119 @@
+diff --git a/engine/step.inc b/engine/step.inc
+index aacb6cc..aaf0c0c 100644
+--- a/engine/step.inc
++++ b/engine/step.inc
+@@ -1635,9 +1635,34 @@ struct Q4PrefixHdr {
+   uint32_t pos;
+   uint32_t conv_par;
+   uint32_t ple_par;
+-  uint32_t reserved;
++  uint32_t df2_pos;  // drafter context position; its K/V ring ends the file. Q4_PCACHE_NO_DF2: no ring saved
+ };
+ static constexpr uint32_t Q4_PCACHE_MAGIC = 0x51345043u;  // "Q4PC"
++static constexpr uint32_t Q4_PCACHE_VERSION = 2u;         // 2: carries the DFlash2 context ring
++static constexpr uint32_t Q4_PCACHE_NO_DF2 = 0xFFFFFFFFu;
++
++// Hash of the code that computed a snapshot's state: this binary and the kernel sources it compiles at
++// run time. A snapshot written by another build is not restored.
++static uint64_t engine_build_hash() {
++  static const uint64_t cached = [] {
++    uint64_t h = 1469598103934665603ull;
++    auto mix_file = [&](NSString* path) {
++      NSData* d = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
++      if (!d) mtl::die("pcache: cannot read a file of the engine build");
++      const uint8_t* p = (const uint8_t*)d.bytes;
++      for (NSUInteger i = 0; i < d.length; i++) { h ^= p[i]; h *= 1099511628211ull; }
++    };
++    @autoreleasepool {
++      mix_file(NSBundle.mainBundle.executablePath);
++      NSString* dir = [NSString stringWithUTF8String:(mtl::tree_root() + "/engine/kernels").c_str()];
++      NSArray<NSString*>* names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil];
++      for (NSString* n in [names sortedArrayUsingSelector:@selector(compare:)])
++        if ([n hasSuffix:@".metal"] || [n hasSuffix:@".h"]) mix_file([dir stringByAppendingPathComponent:n]);
++    }
++    return h;
++  }();
++  return cached;
++}
+ 
+ uint64_t Model::prefix_fingerprint() const {
+   uint64_t h = 1469598103934665603ull;
+@@ -1649,6 +1674,9 @@ uint64_t Model::prefix_fingerprint() const {
+     mix(l.convh ? l.convh.length : 0u);
+     mix(l.plehist ? l.plehist.length : 0u);
+   }
++  mix(has_df2 ? 1u : 0u);
++  if (has_df2) { mix(df2_nL); mix(df2_nkv); mix(df2_hd); mix(df2_cap); mix(df2_window); mix(df2_block); }
++  mix(engine_build_hash());
+   return h;
+ }
+ 
+@@ -1663,6 +1691,7 @@ size_t Model::prefix_bytes(uint32_t p) const {
+     }
+     for (id<MTLBuffer> b : {l.S, l.convh, l.plehist}) if (b) tot += b.length;
+   }
++  if (has_df2) for (const auto& dl : df2_L) tot += dl.k_cache.length + dl.v_cache.length;
+   return tot;
+ }
+ 
+@@ -1672,7 +1701,7 @@ bool Model::read_prefix_header(const std::string& path, uint64_t expected_fp,
+   if (!f) return false;
+   Q4PrefixHdr hdr{};
+   if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != Q4_PCACHE_MAGIC ||
+-      hdr.version != 1u || hdr.fp != expected_fp || hdr.pos == 0) {
++      hdr.version != Q4_PCACHE_VERSION || hdr.fp != expected_fp || hdr.pos == 0) {
+     fclose(f);
+     return false;
+   }
+@@ -1700,7 +1729,9 @@ bool Model::save_prefix(const std::string& path, double* out_ms, size_t* out_byt
+     written += n;
+     return true;
+   };
+-  const Q4PrefixHdr hdr{Q4_PCACHE_MAGIC, 1u, prefix_fingerprint(), pos, conv_par, ple_par, 0u};
++  const bool with_df2 = has_df2 && df2_synced;
++  const Q4PrefixHdr hdr{Q4_PCACHE_MAGIC, Q4_PCACHE_VERSION, prefix_fingerprint(), pos, conv_par, ple_par,
++                        with_df2 ? df2_ctx_pos : Q4_PCACHE_NO_DF2};
+   bool ok = wr(&hdr, sizeof(hdr)) && wr(history.data(), size_t(pos) * 4u);
+   const size_t P = pos;
+   for (const auto& l : L) {
+@@ -1722,6 +1753,9 @@ bool Model::save_prefix(const std::string& path, double* out_ms, size_t* out_byt
+       if (b) ok = ok && wr(b.contents, b.length);
+   }
+   ok = ok && wr(h_last_row.contents, size_t(H) * HC * 4u);
++  if (with_df2)
++    for (const auto& dl : df2_L)
++      ok = ok && wr(dl.k_cache.contents, dl.k_cache.length) && wr(dl.v_cache.contents, dl.v_cache.length);
+   if (fclose(f) != 0) ok = false;
+   if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+     unlink(tmp.c_str());
+@@ -1739,7 +1773,7 @@ bool Model::load_prefix(const std::string& path, double* out_ms) {
+   if (!f) return false;
+   Q4PrefixHdr hdr{};
+   if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != Q4_PCACHE_MAGIC ||
+-      hdr.version != 1u || hdr.fp != prefix_fingerprint() || hdr.pos == 0 || hdr.pos > cap) {
++      hdr.version != Q4_PCACHE_VERSION || hdr.fp != prefix_fingerprint() || hdr.pos == 0 || hdr.pos > cap) {
+     fclose(f);
+     return false;
+   }
+@@ -1772,6 +1806,10 @@ bool Model::load_prefix(const std::string& path, double* out_ms) {
+       if (b) ok = ok && rdb(b.contents, b.length);
+   }
+   ok = ok && rdb(h_last_row.contents, size_t(H) * HC * 4u);
++  const bool with_df2 = has_df2 && hdr.df2_pos != Q4_PCACHE_NO_DF2;
++  if (with_df2)
++    for (auto& dl : df2_L)
++      ok = ok && rdb(dl.k_cache.contents, dl.k_cache.length) && rdb(dl.v_cache.contents, dl.v_cache.length);
+   fclose(f);
+   if (!ok) {
+     reset();
+@@ -1786,7 +1824,9 @@ bool Model::load_prefix(const std::string& path, double* out_ms) {
+   ple_par = hdr.ple_par;
+   history = std::move(toks);
+   lk.clear_all();
+-  mtp_synced = df2_synced = false;
++  mtp_synced = false;
++  df2_synced = with_df2;
++  df2_ctx_pos = with_df2 ? hdr.df2_pos : 0u;
+   mtp_pos = 0;
+   if (out_ms) *out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+   return true;

@@ -1,0 +1,13 @@
+Keep idle HTTP connections open for 600 s (uvicorn default 5 s): agent clients reuse the socket after a long tool call.
+
+diff --git a/server/dankattn_server.py b/server/dankattn_server.py
+index eee325d..c691410 100644
+--- a/server/dankattn_server.py
++++ b/server/dankattn_server.py
+@@ -344,4 +344,5 @@ async def chat(request: Request):
+ 
+ 
+ if __name__ == "__main__":
+-    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
++    # uvicorn closes an idle connection after 5 s; an agent whose tool ran longer then reuses a dead socket
++    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning", timeout_keep_alive=600)
