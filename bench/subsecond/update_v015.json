@@ -1,0 +1,60 @@
+{
+  "brand_left": "metaxito",
+  "brand_right": "subsecond",
+  "hardware": "M4 Pro · 64 GB",
+  "subtitle": "Qwen4-35B-A3B · v015 · total = since day 1",
+  "areas": [
+    {
+      "label": "Typical",
+      "sub": "7 prompts, 2K–32K",
+      "from": "93",
+      "to": "96",
+      "gain": "+3.4%",
+      "total": "+283%"
+    },
+    {
+      "label": "Coding",
+      "sub": "HumanEval+",
+      "from": "143",
+      "to": "155",
+      "gain": "+8.5%",
+      "total": "+516%"
+    },
+    {
+      "label": "Tool calls",
+      "sub": "constrained",
+      "from": "115",
+      "to": "121",
+      "gain": "+4.7%",
+      "total": "+379%"
+    },
+    {
+      "label": "Long context",
+      "sub": "32K prompt",
+      "from": "100",
+      "to": "103",
+      "gain": "+3.1%",
+      "total": "+307%"
+    }
+  ],
+  "changes_title": "What changed",
+  "changes": [
+    {
+      "what": "MoE verify skips empty expert blocks",
+      "from": "idea: Splash audit"
+    },
+    {
+      "what": "Drafter attention on matrix units",
+      "from": "idea: Splash audit"
+    },
+    {
+      "what": "Parallel split-K matmul join",
+      "from": "DankAttn PR #10"
+    }
+  ],
+  "note": "Same output, token for token.",
+  "col_speed": "tok/s",
+  "col_update": "update",
+  "col_total": "total",
+  "base_note": "day 1 = B0 (r000): plain one-token decode, 24.78 / 25.62 tok/s on the 2K / 8K gate prompts (geomean 25.2), before DFlash2 and kernel work. B0 was not run per area; plain decode speed hardly depends on the content."
+}

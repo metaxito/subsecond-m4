@@ -426,10 +426,13 @@ kernel void attn_rows(device const float* q [[buffer(0)]], device const float* g
                       uint3 g [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]],
                       uint3 ntg [[threads_per_threadgroup]]) {
-  constexpr uint TT = 16;
-  threadgroup bfloat Ks[TT][256], Vs[TT][256];
-  threadgroup uint toks[TT];
-  const uint ntid = ntg.x;
+  // K/V tiles are staged as f32 (converted once per tile, not once per head). Per token the arithmetic is
+  // unchanged (bf16 -> f32 is exact). V: a lane owns the 8 dims stored at [lane*8, lane*8+8) of the vperm
+  // layout; per dim the update is the same, only which lane holds a dim changes. A tile's scores are all
+  // computed first (independent simd_sums), then the sequential online softmax runs over them in token order.
+  constexpr uint TT = 8;
+  threadgroup float Kf[TT][256], Vf[TT][256];
+  const uint nsg = ntg.x / 32;
   const uint row = g.x, kvh = g.y, sp = g.z, G = a.nh / a.nkv, h = kvh * G + sg;
   const uint pos = a.p0 + row;
   const uint k = a.budget / a.ratio;
@@ -447,37 +450,51 @@ kernel void attn_rows(device const float* q [[buffer(0)]], device const float* g
   for (uint j0 = j_begin; j0 < j_end; j0 += TT) {
     const uint nt = min(TT, j_end - j0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t < nt) {
-      const uint j = j0 + t;
+    // simdgroup s stages tokens s, s + nsg, ..: lane = 8 dims (hd 256 = 32 lanes x 8)
+    for (uint jj = sg; jj < nt; jj += nsg) {
+      const uint j = j0 + jj;
       uint tok;
       if (all) tok = j;
       else if (j < nb_sel * a.ratio) tok = sel[size_t(row) * k + j / a.ratio] * a.ratio + j % a.ratio;
       else tok = tail0 + (j - nb_sel * a.ratio);
-      toks[t] = tok;
+      const size_t base = (size_t(tok) * a.nkv + kvh) * a.hd + lane * 8;
+      const uint4 kw = *(device const uint4*)(Kc + base), vw = *(device const uint4*)(Vc + base);
+      *(threadgroup float4*)&Kf[jj][lane * 8] = float4(as_type<float>(kw.x << 16), as_type<float>(kw.x & 0xFFFF0000u), as_type<float>(kw.y << 16), as_type<float>(kw.y & 0xFFFF0000u));
+      *(threadgroup float4*)&Kf[jj][lane * 8 + 4] = float4(as_type<float>(kw.z << 16), as_type<float>(kw.z & 0xFFFF0000u), as_type<float>(kw.w << 16), as_type<float>(kw.w & 0xFFFF0000u));
+      *(threadgroup float4*)&Vf[jj][lane * 8] = float4(as_type<float>(vw.x << 16), as_type<float>(vw.x & 0xFFFF0000u), as_type<float>(vw.y << 16), as_type<float>(vw.y & 0xFFFF0000u));
+      *(threadgroup float4*)&Vf[jj][lane * 8 + 4] = float4(as_type<float>(vw.z << 16), as_type<float>(vw.z & 0xFFFF0000u), as_type<float>(vw.w << 16), as_type<float>(vw.w & 0xFFFF0000u));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = t; e < nt * (a.hd / 8); e += ntid) {
-      const uint jj = e / (a.hd / 8), d8 = e % (a.hd / 8);
-      const size_t base = (size_t(toks[jj]) * a.nkv + kvh) * a.hd + d8 * 8;
-      *(threadgroup uint4*)&Ks[jj][d8 * 8] = *(device const uint4*)(Kc + base);
-      *(threadgroup uint4*)&Vs[jj][d8 * 8] = *(device const uint4*)(Vc + base);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint jj = 0; jj < nt; jj++) {
+    float dd[TT];
+#pragma unroll
+    for (uint jj = 0; jj < TT; jj++) {
+      const float4 k0 = *(threadgroup const float4*)&Kf[jj][lane * 8], k1 = *(threadgroup const float4*)&Kf[jj][lane * 8 + 4];
+      const float kv[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
       float d = 0.0f;
-      for (int i = 0; i < 8; i++) d = fma(qv[i], float(Ks[jj][lane * 8 + i]), d);
-      d = simd_sum(d) * scale;
-      const float mn = max(m, d);
-      const float c = exp(m - mn), p = exp(d - mn);
-      lsum = lsum * c + p;
-      for (int i = 0; i < 8; i++) acc[i] = acc[i] * c + p * float(Vs[jj][vperm(lane * 8 + i)]);
-      m = mn;
+      for (int i = 0; i < 8; i++) d = fma(qv[i], kv[i], d);
+      dd[jj] = simd_sum(d) * scale;
+    }
+#pragma unroll
+    for (uint jj = 0; jj < TT; jj++) {
+      if (jj < nt) {
+        const float d = dd[jj];
+        const float mn = max(m, d);
+        const float c = exp(m - mn), p = exp(d - mn);
+        lsum = lsum * c + p;
+        const float4 v0 = *(threadgroup const float4*)&Vf[jj][lane * 8], v1 = *(threadgroup const float4*)&Vf[jj][lane * 8 + 4];
+        const float vv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        for (int i = 0; i < 8; i++) acc[i] = acc[i] * c + p * vv[i];
+        m = mn;
+      }
     }
   }
-  // partials: [row][h][split] -> (m, l, acc[hd])
+  // partials: [row][h][split] -> (m, l, acc[hd]); stored element s of a 32-dim chunk is dim (s & 3) * 8 + (s >> 2)
   device float* pp = part + ((size_t(row) * a.nh + h) * SMAX + sp) * (a.hd + 2);
   if (lane == 0) { pp[0] = m; pp[1] = lsum; }
-  for (int i = 0; i < 8; i++) pp[2 + lane * 8 + i] = acc[i];
+  for (int i = 0; i < 8; i++) {
+    const uint s = lane * 8 + i;
+    pp[2 + ((s & ~31u) + (s & 3u) * 8 + ((s >> 2) & 7u))] = acc[i];
+  }
 }
 
 // The same attention on the M5 matrix units (16x32x32 bf16 cooperative tensors, f32

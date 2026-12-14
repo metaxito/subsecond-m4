@@ -728,3 +728,293 @@ kernel void df2_select(device const float* unary [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
+
+// 8d. Block attention on 8x8 f16 MMA (2026-12-14, audit 8.5): one TG per (kv head, split) for all 8 rows x 8 heads,
+// K/V staged once per TG (padded rows, register prefetch). Writes df2_attn_split's partials (df2_attn_reduce).
+// Grid (nkv, n_splits), 256 threads. Needs B == 8, nh == 8 nkv, hd == 128, cap % 32 == 0.
+static inline uint4 bf8_to_h8(uint4 v) {
+  uint4 o;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 4u; i++) {
+    const uint w = v[i];
+    const half2 h = half2(as_type<float>(w << 16), as_type<float>(w & 0xFFFF0000u));
+    o[i] = as_type<uint>(h);
+  }
+  return o;
+}
+kernel void df2_attn_mma(device const float* Q [[buffer(0)]],
+                         device const uint4* K_ctx [[buffer(1)]],
+                         device const uint4* V_ctx [[buffer(2)]],
+                         device const uint4* K_blk [[buffer(3)]],
+                         device const uint4* V_blk [[buffer(4)]],
+                         device float* part_out [[buffer(5)]],
+                         constant Df2AttnArgs& a [[buffer(6)]],
+                         device const uint* gpu_acc [[buffer(7)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         ushort sg [[simdgroup_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+  constexpr uint HD = 128u, R = 8u, CT = 32u;    // CT tokens per chunk
+  constexpr uint U4 = HD * 2u / 16u;              // uint4 per token row (16)
+  constexpr uint U4P = U4 + 1u, HP = HD + 8u;    // padded row (17 uint4 = 136 bf16): no bank conflicts
+  const uint kvh = tg.x, sp = tg.y;
+  const uint qh = kvh * 8u + sg;
+  const uint ctx_len = a.use_acc ? gpu_acc[3] : a.ctx_len;
+  const uint qid = lane / 4u;
+  const uint fm = (qid & 4u) + (lane / 2u) % 4u;
+  const uint fn = (qid & 2u) * 2u + (lane % 2u) * 2u;
+  const uint t_start_row = (ctx_len + fm + 1u > a.window) ? (ctx_len + fm + 1u - a.window) : 0u;
+  const uint t_lo = (ctx_len + 1u > a.window) ? (ctx_len + 1u - a.window) : 0u;
+  const uint t_lo32 = t_lo & ~(CT - 1u);
+  const uint n_ch = (ctx_len > t_lo32) ? (ctx_len - t_lo32 + CT - 1u) / CT : 0u;
+  const uint per = (n_ch + a.n_splits - 1u) / a.n_splits;
+  const uint c0 = sp * per, c1 = min(n_ch, c0 + per);
+  const bool do_blk = sp == 0u;
+  const uint n_iter = (c1 > c0 ? c1 - c0 : 0u) + (do_blk ? 1u : 0u);
+
+  threadgroup uint4 kvs[2 * CT * U4P];            // [K chunk | V chunk], 17 KB
+  threadgroup half ps[8][R][CT];
+  threadgroup half* qs = (threadgroup half*)kvs;   // [8 heads][8 rows][128]
+  const float scale = rsqrt(float(HD));
+  for (uint i = lane; i < R * HD; i += 32u) {
+    const uint r = i / HD, d = i % HD;
+    qs[(sg * R + r) * HP + d] = half(Q[(size_t(r) * a.nh + qh) * HD + d] * scale);
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  simdgroup_matrix<half, 8, 8> qm[16];
+  #pragma clang loop unroll(full)
+  for (uint k = 0; k < 16u; k++) simdgroup_load(qm[k], qs + sg * R * HP + k * 8u, HP);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint kv_row = a.nkv * U4;                 // uint4 per cache slot
+  auto load_chunk = [&](uint it, thread uint4* rg) {
+    const bool blk = do_blk && it == n_iter - 1u;
+    #pragma clang loop unroll(full)
+    for (uint q = 0; q < 2u; q++) {
+      const uint idx = tid + q * 256u, tok = idx / U4, part = idx % U4;
+      if (blk) {
+        const bool ok = tok < R;
+        rg[q] = ok ? K_blk[size_t(tok) * kv_row + kvh * U4 + part] : uint4(0u);
+        rg[2u + q] = ok ? V_blk[size_t(tok) * kv_row + kvh * U4 + part] : uint4(0u);
+      } else {
+        const uint t = t_lo32 + (c0 + it) * CT + tok;
+        const size_t off = size_t(t % a.cap) * kv_row + kvh * U4 + part;
+        rg[q] = K_ctx[off];
+        rg[2u + q] = V_ctx[off];
+      }
+    }
+  };
+
+  simdgroup_matrix<float, 8, 8> om[16];
+  #pragma clang loop unroll(full)
+  for (uint k = 0; k < 16u; k++) om[k] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  float m_run = -1e30f, l_run = 0.0f;
+
+  uint4 rg[4];
+  if (n_iter > 0u) load_chunk(0u, rg);
+  threadgroup const half* ks = (threadgroup const half*)kvs;
+  threadgroup const half* vs = ks + CT * HP;
+  for (uint it = 0; it < n_iter; it++) {
+    #pragma clang loop unroll(full)
+    for (uint q = 0; q < 2u; q++) {
+      const uint idx = tid + q * 256u, so = (idx / U4) * U4P + idx % U4;
+      kvs[so] = bf8_to_h8(rg[q]);
+      kvs[CT * U4P + so] = bf8_to_h8(rg[2u + q]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (it + 1u < n_iter) load_chunk(it + 1u, rg);
+    const bool blk = do_blk && it == n_iter - 1u;
+    const uint t_abs0 = t_lo32 + (c0 + it) * CT;
+
+    simdgroup_matrix<float, 8, 8> s[4];
+    #pragma clang loop unroll(full)
+    for (uint n = 0; n < 4u; n++) s[n] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    #pragma clang loop unroll(full)
+    for (uint k = 0; k < 16u; k++) {
+      #pragma clang loop unroll(full)
+      for (uint n = 0; n < 4u; n++) {
+        simdgroup_matrix<half, 8, 8> kt;
+        simdgroup_load(kt, ks + (n * 8u) * HP + k * 8u, HP, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(s[n], qm[k], kt, s[n]);
+      }
+    }
+    float sv[8];
+    bool vv[8];
+    float mx = -1e30f;
+    #pragma clang loop unroll(full)
+    for (uint n = 0; n < 4u; n++) {
+      thread auto& se = s[n].thread_elements();
+      #pragma clang loop unroll(full)
+      for (uint e = 0; e < 2u; e++) {
+        const uint c = n * 8u + fn + e;
+        bool v;
+        if (blk) v = c <= fm;
+        else { const uint t = t_abs0 + c; v = t >= t_start_row && t < ctx_len; }
+        vv[n * 2u + e] = v;
+        sv[n * 2u + e] = v ? se[e] : -1e30f;
+        mx = max(mx, sv[n * 2u + e]);
+      }
+    }
+    mx = max(mx, simd_shuffle_xor(mx, 1));
+    mx = max(mx, simd_shuffle_xor(mx, 8));
+    const float m_new = max(m_run, mx);
+    float psum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint n = 0; n < 4u; n++)
+      #pragma clang loop unroll(full)
+      for (uint e = 0; e < 2u; e++) {
+        const float p = vv[n * 2u + e] ? exp(sv[n * 2u + e] - m_new) : 0.0f;
+        psum += p;
+        ps[sg][fm][n * 8u + fn + e] = half(p);
+      }
+    psum += simd_shuffle_xor(psum, 1);
+    psum += simd_shuffle_xor(psum, 8);
+    const float al = (l_run > 0.0f) ? exp(m_run - m_new) : 0.0f;
+    l_run = l_run * al + psum;
+    m_run = m_new;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_matrix<half, 8, 8> pm[4];
+    #pragma clang loop unroll(full)
+    for (uint n = 0; n < 4u; n++) simdgroup_load(pm[n], &ps[sg][0][n * 8u], CT);
+    #pragma clang loop unroll(full)
+    for (uint k = 0; k < 16u; k++) {
+      thread auto& oe = om[k].thread_elements();
+      oe[0] *= al;
+      oe[1] *= al;
+    }
+    #pragma clang loop unroll(full)
+    for (uint n = 0; n < 4u; n++) {
+      #pragma clang loop unroll(full)
+      for (uint k = 0; k < 16u; k++) {
+        simdgroup_matrix<half, 8, 8> vt;
+        simdgroup_load(vt, vs + (n * 8u) * HP + k * 8u, HP);
+        simdgroup_multiply_accumulate(om[k], pm[n], vt, om[k]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  device float* dst = part_out + ((size_t(fm) * a.nh + qh) * a.n_splits + sp) * 130u;
+  #pragma clang loop unroll(full)
+  for (uint k = 0; k < 16u; k++) {
+    thread auto& oe = om[k].thread_elements();
+    dst[k * 8u + fn] = oe[0];
+    dst[k * 8u + fn + 1u] = oe[1];
+  }
+  if (fn == 0u) { dst[128u] = m_run; dst[129u] = l_run; }
+}
+
+// 9c. Exact top-16 v2 (2026-12-14): same order and outputs as p1/p2 (value desc, index asc); register sort per
+// thread, simdgroup butterfly pops, 8 x 16 merge. p1 91.6 -> 34.1 us for 7 x 32768.
+static inline bool tk_better(float av, uint ai, float bv, uint bi) { return av > bv || (av == bv && ai < bi); }
+template <uint NV>
+static inline void tk_sort(thread float* v, thread uint* ix) {
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < NV; i++) {
+#pragma clang loop unroll(full)
+    for (uint j = 0; j + 1u < NV - i; j++) {
+      if (tk_better(v[j + 1u], ix[j + 1u], v[j], ix[j])) {
+        const float tv = v[j]; v[j] = v[j + 1u]; v[j + 1u] = tv;
+        const uint ti = ix[j]; ix[j] = ix[j + 1u]; ix[j + 1u] = ti;
+      }
+    }
+  }
+}
+template <uint NV>
+static inline void tk_pop16(thread float* v, thread uint* ix, ushort lane, thread float& ov, thread uint& oi) {
+  ov = -1e30f; oi = 0xFFFFFFFFu;
+  for (uint k = 0; k < 16u; k++) {
+    float bv = v[0]; uint bi = ix[0];
+#pragma clang loop unroll(full)
+    for (ushort d = 1; d < 32; d <<= 1) {
+      const float xv = simd_shuffle_xor(bv, d);
+      const uint xi = simd_shuffle_xor(bi, d);
+      if (tk_better(xv, xi, bv, bi)) { bv = xv; bi = xi; }
+    }
+    if (lane == k) { ov = bv; oi = bi; }
+    if (bi != 0xFFFFFFFFu && ix[0] == bi) {
+#pragma clang loop unroll(full)
+      for (uint j = 0; j + 1u < NV; j++) { v[j] = v[j + 1u]; ix[j] = ix[j + 1u]; }
+      v[NV - 1u] = -1e30f; ix[NV - 1u] = 0xFFFFFFFFu;
+    }
+  }
+}
+static inline void tk_merge8(threadgroup float* sv, threadgroup uint* si, ushort sg, ushort lane, float ov, uint oi,
+                             thread float& fv, thread uint& fi) {
+  if (lane < 16u) { sv[sg * 16u + lane] = ov; si[sg * 16u + lane] = oi; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  fv = -1e30f; fi = 0xFFFFFFFFu;
+  if (sg != 0u) return;
+  float v[4]; uint ix[4];
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 4u; j++) { v[j] = sv[lane * 4u + j]; ix[j] = si[lane * 4u + j]; }  // (sg = lane / 4) list, already sorted
+  tk_pop16<4>(v, ix, lane, fv, fi);
+}
+
+kernel void df2_topk16_p1v2(device const float* logits [[buffer(0)]],
+                            device float* part_v [[buffer(1)]],
+                            device uint* part_i [[buffer(2)]],
+                            constant Df2TopkArgs& a [[buffer(3)]],
+                            uint2 tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            ushort sg [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr uint NV = 8u;
+  const uint row = tg.x, blk = tg.y;
+  device const float* lr = logits + size_t(row) * a.V_pad;
+  const uint stride = a.n_blk * 256u;
+  float v[NV]; uint ix[NV];
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < NV; j++) {
+    const uint vi = blk * 256u + tid + j * stride;
+    const bool ok = vi < a.V_valid;
+    v[j] = ok ? lr[vi] : -1e30f;
+    ix[j] = ok ? vi : 0xFFFFFFFFu;
+  }
+  tk_sort<NV>(v, ix);
+  float ov; uint oi;
+  tk_pop16<NV>(v, ix, lane, ov, oi);
+  threadgroup float sv[128];
+  threadgroup uint si[128];
+  float fv; uint fi;
+  tk_merge8(sv, si, sg, lane, ov, oi, fv, fi);
+  if (sg == 0u && lane < 16u) {
+    const size_t out_base = (size_t(row) * a.n_blk + blk) * 16u;
+    part_v[out_base + lane] = fv;
+    part_i[out_base + lane] = fi;
+  }
+}
+
+kernel void df2_topk16_p2v2(device const float* part_v [[buffer(0)]],
+                            device const uint* part_i [[buffer(1)]],
+                            device float* top_v [[buffer(2)]],
+                            device uint* top_i [[buffer(3)]],
+                            device const uint* sub_ids [[buffer(4)]],
+                            constant Df2TopkArgs& a [[buffer(5)]],
+                            uint row [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            ushort sg [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
+  constexpr uint NV = 4u;
+  const uint n_in = a.n_blk * 16u;
+  const size_t in_base = size_t(row) * n_in;
+  float v[NV]; uint ix[NV];
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < NV; j++) {
+    const uint idx = tid + j * 256u;
+    const bool ok = idx < n_in;
+    v[j] = ok ? part_v[in_base + idx] : -1e30f;
+    ix[j] = ok ? part_i[in_base + idx] : 0xFFFFFFFFu;
+  }
+  tk_sort<NV>(v, ix);
+  float ov; uint oi;
+  tk_pop16<NV>(v, ix, lane, ov, oi);
+  threadgroup float sv[128];
+  threadgroup uint si[128];
+  float fv; uint fi;
+  tk_merge8(sv, si, sg, lane, ov, oi, fv, fi);
+  if (sg == 0u && lane < 16u) {
+    top_v[size_t(row) * 16u + lane] = fv;
+    top_i[size_t(row) * 16u + lane] = (a.mapped && fi < a.V_valid) ? sub_ids[fi] : fi;
+  }
+}

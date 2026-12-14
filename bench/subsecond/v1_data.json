@@ -2,10 +2,10 @@
   "schema_version": "1.0",
   "project": "subsecond",
   "release": "v1",
-  "version_tag": "v014",
-  "generated_at": "2026-12-11",
+  "version_tag": "v015",
+  "generated_at": "2026-12-14",
   "hardware": {
-    "machine": "Apple Mac mini M4 Pro (64 GB)",
+    "machine": "Apple Mac (macximus)",
     "soc": "Apple M4 Pro",
     "gpu": "20-core Apple9 GPU (no M5 Neural Accelerators / NAX)",
     "unified_memory_gib": 64,
@@ -19,8 +19,8 @@
     "upstream_repo": "Qwen/Qwen4-35B-A3B",
     "upstream_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
     "architecture": "40-layer hybrid MoE (30 Gated DeltaNet linear-attention layers + 10 QSA sparse-attention layers, 4-stream Hyper-Connections, 256 routed experts top-8 + shared expert, ~3B active params)",
-    "engine": "DankAttn (base SHA c63ef61df0c8f3dacdf1d0c576d069e84912b1ae + base_patches + target/patches 0000/0002/0003 + 6 ship/patches)",
-    "pack_path": "$HOME/models/pack-qwen4-35b-w4g64",
+    "engine": "DankAttn (base SHA c63ef61df0c8f3dacdf1d0c576d069e84912b1ae + base_patches + target/patches 0000/0002-squash-dg004 at 4492673 + 6 ship/patches)",
+    "pack_path": "/Users/maxitomini/models/pack-qwen4-35b-w4g64",
     "quantization": {
       "routed_moe_experts": "W4-g64 symmetric int4 (pack-qwen4-35b-w4g64; note pack manifest.json metadata string says W4g128 while README.md specifies W4-g64)",
       "dense_projections": "W8-g128 (hc.up at g64), repacked at load for Apple9 8x8 fragments (W8D)",
@@ -30,8 +30,9 @@
       "mapped_weights_gb": 21.7
     },
     "launcher": "bin/subsecond-m4-v1",
-    "worktree": ".worktrees/ship-v014",
-    "ship_tree": "4215cbe6bbb8d00aa0530120f3c6781fa26ff6c2",
+    "worktree": ".worktrees/ship-v015",
+    "ship_tree": "536e5f3d4768a851b7d839fd0204c51f4a37ed8c",
+    "rollback_worktree": ".worktrees/ship-v014 (tree 4215cbe6bbb8d00aa0530120f3c6781fa26ff6c2)",
     "defaults": {
       "CAP": 65536,
       "THINK_BUDGET": 8192,
@@ -233,8 +234,38 @@
       "ttft_2k_ms": 2440.0,
       "ttft_8k_ms": 9566.3,
       "peak_gib": 9.2,
-      "notes": "PLE I/O tuning (ng_io_q5: <=0.02% delta, 98.6% page-cache resident) REJECT; q5a (pr10b + attn_rows f32 K/V tiles) REJECT 2.8649 (+0.37% vs same-session ctl 2.8544, bar 2.8943); q5b (+ non-isomorphic mm.up on mm2 for M>=5) REJECT 2.8674 (+0.47% vs ctl 2.8539, below bar and failed Q5_greedy 4g_ex=5>4). v014 remains shipped v1.",
+      "notes": "PLE I/O tuning (ng_io_q5: <=0.02% delta, 98.6% page-cache resident) REJECT; q5a (pr10b + attn_rows f32 K/V tiles) REJECT 2.8649 (+0.37% vs same-session ctl 2.8544, bar 2.8943); q5b (+ non-isomorphic mm.up on mm2 for M>=5) REJECT 2.8674 (+0.47% vs ctl 2.8539, below bar and failed Q5_greedy 4g_ex=5>4). v014 remained shipped v1 until v015.",
       "source": "qledger_v2/verdicts.jsonl"
+    },
+    {
+      "stage": "dg003",
+      "commit_or_tree": "6e1e450",
+      "ruler": "dgates (replay)",
+      "scalar": 3.5869,
+      "tok_s_2k": 93.58,
+      "tok_s_8k": 87.37,
+      "free_tok_s_2k": 99.79,
+      "free_tok_s_8k": 89.01,
+      "ttft_2k_ms": 2435.0,
+      "ttft_8k_ms": 9561.7,
+      "peak_gib": 9.2,
+      "notes": "0004-w4s-moe-skip-dead-block: grouped W4S MoE runs only the live 8-row block when an expert's live rows sit in one block (verify M 9-16), bit-exact; +1.55% vs dg002 3.5320. Not shipped alone (q6a on qgates_v2 REJECT 2.8600: frozen R_ref cannot credit the extra rows).",
+      "source": "dledger/verdicts.jsonl"
+    },
+    {
+      "stage": "v015 / dg004 (shipped v1)",
+      "commit_or_tree": "536e5f3d4768a851b7d839fd0204c51f4a37ed8c",
+      "ruler": "dgates (replay)",
+      "scalar": 3.6599,
+      "tok_s_2k": 95.26,
+      "tok_s_8k": 89.36,
+      "free_tok_s_2k": 101.85,
+      "free_tok_s_8k": 90.52,
+      "ttft_2k_ms": 2435.3,
+      "ttft_8k_ms": 9558.0,
+      "peak_gib": 9.201,
+      "notes": "dg004 (4492673): squash 0002-0004 + attn_rows f32 K/V tiles (q5-pr10b) + drafter df2_attn_mma (f16 MMA) + exact top-16 v2, all bit-exact; +2.04% vs dg003 3.5869. Ship tree = dg004 + the 6 v014 ship/patches; 26/26 idcheck vs v014; 7-prompt speed suite 96.5 tok/s (v014 93.3).",
+      "source": "dledger/verdicts.jsonl, ship/results/idcheck_v015.json"
     }
   ],
   "benchmarks": {
@@ -273,6 +304,27 @@
           "ship/results/he_ext_v014_think.eval.json",
           "ship/results/ext_he_v014_think.stats.json"
         ]
+      },
+      "thinking_off_v015": {
+        "pass": 148,
+        "total": 164,
+        "pass_pct": 90.24,
+        "wilson95_pct": [84.74, 93.91],
+        "base_humaneval_pass": 156,
+        "base_humaneval_pct": 95.12,
+        "decode_tok_s": 155.33,
+        "tok_per_round": 6.128,
+        "median_ttft_ms": 335,
+        "total_tokens": 54563,
+        "total_rounds": 8904,
+        "max_new": 1280,
+        "hit_token_cap": 2,
+        "unparseable": 0,
+        "peak_gib": 9.16,
+        "pageouts": 0,
+        "speed_unreliable": false,
+        "notes": "164/164 token-identical to v014 (he_v014_off: 143.11 tok/s, 5.973 tok/round) and so to v008/v009; speed gain from cheaper verify (more rows per round) and drafter kernels",
+        "sources": ["ship/results/he_v015_off.eval.json", "ship/results/he_v015_off.stats.json", "ship/results/he_v014_off.stats.json"]
       },
       "thinking_off_v008_v009": {
         "pass": 148,
@@ -460,30 +512,9 @@
         "median_output_tokens": 8491,
         "transient_connection_errors": 8,
         "sources": [
-          "ship/results/tb21_v013/compare_inkling.json",
           "ship/results/tb21_v013/run.json",
           "ship/results/tb21_v013/server.log"
         ]
-      },
-      "inkling_2_mini": {
-        "model": "inkling-2-mini-mtplx-optimized-quality",
-        "passed": 13,
-        "total": 30,
-        "pass_rate_pct": 43.33,
-        "timeouts": 13,
-        "ungraded": 0,
-        "total_wall_s": 5439.84,
-        "server_decode_tok_s": 43.4,
-        "server_ttft_median_s": 0.86,
-        "server_ttft_p90_s": 3.19,
-        "prefix_cache_reuse_pct": 93.13,
-        "turns": 316,
-        "tool_calls": 300,
-        "tool_errors": 22,
-        "turns_with_tool_markup_in_text": 0,
-        "median_output_tokens": 4972,
-        "notes": "Ran behind proxy_v2 with 2500-token ThinkingGuard; paired vs Qwen4 v013: 12 both, 7 Qwen4-only, 1 Inkling-only (sign test p=0.07)",
-        "source": "ship/results/tb21_v013/compare_inkling.json"
       },
       "v014_5task_cap_rerun": {
         "tasks_rerun": 5,
@@ -554,9 +585,80 @@
         }
       }
     },
+    "speed_suite_7prompt": {
+      "version": "v015",
+      "date": "2026-12-14",
+      "prompts": ["code_edit_2048", "tool_json_2048", "reasoning_2048", "code_edit_8192", "tool_json_8192", "reasoning_8192", "long_32k"],
+      "n_gen": 256,
+      "cap": 32768,
+      "reps": 2,
+      "mode": "serve, speculative, greedy",
+      "decode_tok_s_mean_of_reps": {
+        "code_edit_2048": 89.62,
+        "tool_json_2048": 94.8,
+        "reasoning_2048": 120.28,
+        "code_edit_8192": 79.28,
+        "tool_json_8192": 94.86,
+        "reasoning_8192": 98.69,
+        "long_32k": 102.56
+      },
+      "decode_tok_s_best_of_2": {
+        "code_edit_2048": 90.29,
+        "tool_json_2048": 95.91,
+        "reasoning_2048": 120.63,
+        "code_edit_8192": 79.44,
+        "tool_json_8192": 94.95,
+        "reasoning_8192": 101.06,
+        "long_32k": 102.9
+      },
+      "ttft_ms_mean": {
+        "code_edit_2048": 2448,
+        "tool_json_2048": 2446,
+        "reasoning_2048": 2454,
+        "code_edit_8192": 9606,
+        "tool_json_8192": 9590,
+        "reasoning_8192": 9670,
+        "long_32k": 38516
+      },
+      "geomean_7_mean_of_reps": 96.5,
+      "geomean_7_best_of_2": 97.2,
+      "geomean_2k_best_of_2": 101.5,
+      "geomean_8k_best_of_2": 91.3,
+      "long_32k_best_of_2": 102.9,
+      "v014_geomean_7_mean_of_reps": 93.3,
+      "v014_geomean_7_best_of_2": 93.9,
+      "plain_decode_tok_s_mean_6": 50.9,
+      "spec_equals_plain_256": "6/6",
+      "spec_ids_identical_to_v014": "14/14",
+      "peak_footprint_gib": 9.67,
+      "pageouts_session_total": 21,
+      "pageouts_note": "7 in reasoning_8192 r1 spec + 14 in tool_json_2048 plain; flagged, below the 1000-page threshold (v014: 6)",
+      "sources": ["h2h/raw/splash_ours_v015.json", "h2h/raw/splash_ours_v014.json", "h2h/RESULTS.md"]
+    },
     "tool_calling": {
-      "version": "v013 (engine/server tool stack identical in v014 except keep-alive=600)",
+      "version": "v015 (probe rerun 2026-12-14; v013 probe kept below)",
       "probe_50_requests": {
+        "malformed_tool_calls": 0,
+        "pageouts": 4,
+        "decode_tok_s": {
+          "chat_plain": 136.5,
+          "chat_tools_auto": 126.7,
+          "chat_tools_required": 121.5,
+          "chat_tools_strict_auto": 124.5,
+          "chat_json_schema": 84.6,
+          "chat_logprobs": 122.5,
+          "chat_freq_penalty": 70.3,
+          "messages_plain": 137.7,
+          "messages_tools_auto": 125.8,
+          "messages_tools_any": 120.8,
+          "messages_tool_named": 116.2
+        },
+        "strict_auto_skips": "1/6 (same as v013)",
+        "replies_identical_to_v013": "50/50",
+        "notes": "non-tool problems are the same as v013: 6 replies cut off at max_tokens 2000 (plain/logprobs/freq_penalty/messages plain); 4 pageouts flagged",
+        "source": "ship/results/tool_probe_v015.json"
+      },
+      "probe_50_requests_v013": {
         "malformed_tool_calls": 0,
         "pageouts": 0,
         "decode_tok_s": {
@@ -645,8 +747,8 @@
     },
     {
       "topic": "Terminal-Bench 2.1 v013 vs v014 scope",
-      "detail": "The full 30-task tb21-expanded-30 benchmark (19/30 @ 83.8 tok/s vs Inkling 2 Mini 13/30 @ 43.4 tok/s) ran on v013, not v014. On v014, only the 5 tasks that hit the 16,384-token output cap in v013 were rerun (0/5 pass; all 5 hit the 300 s wall timeout, though connection errors dropped 8->0 and tool calls rose from 0-2 to 4-14). Also Inkling ran behind proxy_v2 with a 2500-token ThinkingGuard while Qwen4 ran directly against the server.",
-      "sources": ["ship/results/tb21_v013/compare_inkling.json", "ship/results/tb21_v014_cap/run.json", "ledger/notes.md"]
+      "detail": "The full 30-task tb21-expanded-30 benchmark (19/30 @ 83.8 tok/s) ran on v013, not v014. On v014, only the 5 tasks that hit the 16,384-token output cap in v013 were rerun (0/5 pass; all 5 hit the 300 s wall timeout, though connection errors dropped 8->0 and tool calls rose from 0-2 to 4-14).",
+      "sources": ["ship/results/tb21_v013/run.json", "ship/results/tb21_v014_cap/run.json", "ledger/notes.md"]
     },
     {
       "topic": "Decode-vs-prefill rounding drift",
@@ -657,6 +759,68 @@
       "topic": "nanoattention nano-m1 trade-offs",
       "detail": "Different quantization, same token IDs: both use W4-g64 experts, but nanoattention ran mlx-community/Qwen4-35B-A3B-4bit (dense layers 4-bit too) while our pack keeps dense layers at W8-g128; a bytes-per-token estimate (~2.85 vs ~1.85 GB/token, 1.54x vs measured 1.56x) had attributed most of the plain-decode gap to that, but our own measurement contradicts it: all dense layers in W4 on our engine moved plain decode only from 51.2 to 52.2 tok/s (+2%). Weight precision explains only a small part; the gap is mostly engine execution, i.e. kernels and dispatch (corrected 2026-12-13). nanoattention (nano-m1 knobs) is +56% faster at plain decode (78.6 vs 50.5 tok/s), +11% faster at speculative decode (105.1 vs 94.5 tok/s geomean on 7 speed prompts), and +15% faster on HumanEval+ (166.6 vs 144.5 tok/s). However, nano-m1 failed exactness on 2/6 prompts (spec != plain at tokens 226 and 246 vs our 6/6 exact), scored slightly lower on HumanEval+ (146/164 vs 148/164), and triggered 9 pageouts on speed runs and 143 pageouts on HumanEval+ (vs 0/0 on ours).",
       "sources": ["h2h/RESULTS.md", "h2h/raw/nano_plain_check.json", "ship/results/he_nano-m1.stats.json"]
+    },
+    {
+      "topic": "v015 quality carry-over",
+      "detail": "v015 changes only verify and drafter kernels, all bit-exact: idcheck 26/26, HumanEval+ thinking off 164/164 and the 50-request tool probe 50/50 are token-identical to v014/v013. The thinking-on, sampled, GPQA, long-context and Terminal-Bench rows were measured on v013/v014 and not rerun on v015; greedy rows carry over by identity, sampled rows are expected to (same logits, same seeds) but were not checked.",
+      "sources": ["ship/results/idcheck_v015.json", "ship/results/he_v015_off.stats.json", "ship/results/tool_probe_v015.json"]
     }
-  ]
+  ],
+  "card_overrides": {
+    "_note": "v015 card values: hero/typical = 7-prompt speed suite geomean, mean of 2 reps (96.5; v009 basis 94.5); hours are no longer counted after 38h",
+    "hero_tok_s": "96",
+    "speed_range": {
+      "scale_max": 165.0,
+      "typical": 96.0,
+      "typical_label": "96"
+    },
+    "story": {
+      "end_tok_s": "96",
+      "version_label": "v015",
+      "milestones": [
+        {
+          "name": "B0",
+          "hours": "0h",
+          "tok_s": 25.0,
+          "label": "25",
+          "highlight": false
+        },
+        {
+          "name": "r025",
+          "hours": "2h",
+          "tok_s": 66.0,
+          "label": "66",
+          "highlight": false
+        },
+        {
+          "name": "q003",
+          "hours": "10h",
+          "tok_s": 72.0,
+          "label": "72",
+          "highlight": false
+        },
+        {
+          "name": "v003",
+          "hours": "18h",
+          "tok_s": 82.0,
+          "label": "82",
+          "highlight": false
+        },
+        {
+          "name": "v008",
+          "hours": "20h",
+          "tok_s": 89.0,
+          "label": "89",
+          "highlight": false
+        },
+        {
+          "name": "v015",
+          "hours": "38h+ →",
+          "tok_s": 96.0,
+          "label": "96 tok/s",
+          "highlight": true
+        }
+      ]
+    }
+  }
 }

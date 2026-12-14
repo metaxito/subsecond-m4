@@ -3,12 +3,12 @@
 # requires-python = ">=3.11"
 # dependencies = ["pillow>=10.0"]
 # ///
-"""Reproducible generator for subsecond v1 (v014) visual cards.
+"""Reproducible generator for subsecond v1 (v015) visual cards.
 
-Reads bench/subsecond/v1_data.json if present,
+Reads /Users/maxitomini/hq/subsecond/ship/publish/v1_data.json if present,
 deep-merging any overrides onto built-in v014 defaults, and outputs:
-  - speed_card_v8.png (1080x1620)
-  - speed_story_v5.png (1080x1350)
+  - speed_card_v9.png (1080x1620)    (v014: speed_card_v8.png)
+  - speed_story_v6.png (1080x1350)   (v014: speed_story_v5.png)
 """
 
 from __future__ import annotations
@@ -96,8 +96,8 @@ DEFAULT_DATA: dict[str, Any] = {
             {"name": "v009/v014", "hours": "23–38h", "tok_s": 94.0, "label": "94 tok/s", "highlight": True},
         ],
         "stats": [
-            {"value": "19/30", "label": "Terminal-Bench 2.1", "sub": "vs Inkling 13/30"},
-            {"value": "84", "label": "agent tok/s", "sub": "vs Inkling 43"},
+            {"value": "19/30", "label": "Terminal-Bench 2.1"},
+            {"value": "84", "label": "agent tok/s"},
             {"value": "92.1%", "label": "HumanEval+", "sub": "151 of 164"},
             {"value": "81.8%", "label": "GPQA-Diamond", "sub": "162 of 198"},
         ],
@@ -159,13 +159,9 @@ def _from_canonical_v1_json(raw: dict[str, Any]) -> dict[str, Any]:
 
         tb = bm.get("terminal_bench_2_1", {})
         tb_q = tb.get("qwen4_v013", {}) if isinstance(tb, dict) else {}
-        tb_i = tb.get("inkling_2_mini", {}) if isinstance(tb, dict) else {}
         tb_pass = tb_q.get("passed", 19)
         tb_tot = tb_q.get("total", 30)
-        ink_pass = tb_i.get("passed", 13)
-        ink_tot = tb_i.get("total", 30)
         agent_tok = round(float(tb_q.get("server_decode_tok_s", 83.8)))
-        ink_tok = round(float(tb_i.get("server_decode_tok_s", 43.4)))
 
         tc = bm.get("tool_calling", {})
         tc_p = tc.get("probe_50_requests", {}) if isinstance(tc, dict) else {}
@@ -189,8 +185,10 @@ def _from_canonical_v1_json(raw: dict[str, Any]) -> dict[str, Any]:
             he_pct = float(he_qs["pass_pct_mean"])
             n = len(he_qs.get("pass_per_seed", []))
             he_sub_card = he_sub_story = f"mean of {n} runs"
-        if he_off.get("v009_decode_tok_s"):
-            peak = round(float(he_off["v009_decode_tok_s"]), 1)
+        he_off15 = he.get("thinking_off_v015", {}) if isinstance(he, dict) else {}
+        peak_src = he_off15.get("decode_tok_s") or he_off.get("v009_decode_tok_s")
+        if peak_src:
+            peak = round(float(peak_src), 1)
             out["speed_range"]["peak"] = peak
             out["speed_range"]["peak_label"] = f"{peak:.1f}"
 
@@ -210,16 +208,16 @@ def _from_canonical_v1_json(raw: dict[str, Any]) -> dict[str, Any]:
         out["speed_range"]["agent_label"] = str(agent_tok)
 
         out["stats_v7"] = [
-            {"value": f"{tb_pass}/{tb_tot}", "label": "Terminal-Bench 2.1", "sub": ""},
-            {"value": str(malformed), "label": "broken", "sub": "tool calls", "sub_white": True},
-            {"value": f"{he_pct:.1f}%", "label": "HumanEval+", "sub": he_sub_card},
-            {"value": f"{gp_pct:.1f}%", "label": "GPQA-Diamond", "sub": gp_sub_card},
+            {"value": f"{tb_pass}/{tb_tot}", "label": "Terminal-Bench 2.1"},
+            {"value": str(malformed), "label": "broken tool calls"},
+            {"value": f"{he_pct:.1f}%", "label": "HumanEval+"},
+            {"value": f"{gp_pct:.1f}%", "label": "GPQA-Diamond"},
         ]
-        out["story"]["stats"] = [
-            {"value": f"{tb_pass}/{tb_tot}", "label": "Terminal-Bench 2.1", "sub": f"vs Inkling {ink_pass}/{ink_tot}"},
-            {"value": str(agent_tok), "label": "agent tok/s", "sub": f"vs Inkling {ink_tok}"},
-            {"value": f"{he_pct:.1f}%", "label": "HumanEval+", "sub": he_sub_story},
-            {"value": f"{gp_pct:.1f}%", "label": "GPQA-Diamond", "sub": gp_sub_story},
+        out["story"]["stats"] = [  # no competitor comparisons on the cards
+            {"value": f"{tb_pass}/{tb_tot}", "label": "Terminal-Bench 2.1"},
+            {"value": str(agent_tok), "label": "agent tok/s"},
+            {"value": f"{he_pct:.1f}%", "label": "HumanEval+"},
+            {"value": f"{gp_pct:.1f}%", "label": "GPQA-Diamond"},
         ]
 
     # Progression milestones from v1_data.json if present
@@ -248,9 +246,14 @@ def _from_canonical_v1_json(raw: dict[str, Any]) -> dict[str, Any]:
                 v = round(float(v008["tok_s_2k"]))
                 out["story"]["milestones"][4]["tok_s"] = float(v)
                 out["story"]["milestones"][4]["label"] = str(v)
-            if v008.get("scalar_v1"):
-                out["story"]["speedup"] = f"{float(v008['scalar_v1']):.1f}×"
 
+    return out
+
+
+def _with_speedup(out: dict[str, Any]) -> dict[str, Any]:
+    """Story "N× faster" = headline end / start tok/s (not a ruler scalar)."""
+    st = out["story"]
+    st["speedup"] = f"{float(st['end_tok_s']) / float(st['start_tok_s']):.1f}×"
     return out
 
 
@@ -264,9 +267,9 @@ def load_data(data_path: Path) -> dict[str, Any]:
                 out = _from_canonical_v1_json(raw)
                 if isinstance(raw.get("card_overrides"), dict):
                     out = deep_merge(out, raw["card_overrides"])
-                return out
-            return deep_merge(DEFAULT_DATA, raw)
-    return copy.deepcopy(DEFAULT_DATA)
+                return _with_speedup(out)
+            return _with_speedup(deep_merge(DEFAULT_DATA, raw))
+    return _with_speedup(copy.deepcopy(DEFAULT_DATA))
 
 
 class FontBank:
@@ -496,7 +499,7 @@ def draw_speed_range(
 
     # Labels above track
     f_val = fonts.get("bold", 32)
-    f_sub = fonts.get("regular", 26)
+    f_sub = fonts.get("regular", 28)
     draw_text_center(tdraw, x_start, track_y - 78, sr["start_label"], f_val, GRAY, anchor="lt")
     draw_text_center(tdraw, x_start, track_y - 42, "start", f_sub, GRAY, anchor="lt")
 
@@ -508,7 +511,7 @@ def draw_speed_range(
 
     # Labels below track
     f_mint = fonts.get("bold", 33)
-    f_gsub = fonts.get("regular", 26)
+    f_gsub = fonts.get("regular", 28)
     draw_text_center(tdraw, x_agent, track_y + 34, sr["agent_label"], f_mint, MINT, anchor="lt")
     draw_text_center(tdraw, x_agent, track_y + 74, sr["agent_sub"], f_gsub, GRAY, anchor="lt")
 
@@ -516,7 +519,7 @@ def draw_speed_range(
     draw_text_center(tdraw, x_tools, track_y + 74, sr["tools_sub"], f_gsub, GRAY, anchor="lt")
 
     if show_axis_ticks:
-        f_tick = fonts.get("regular", 22)
+        f_tick = fonts.get("regular", 28)
         for v in (0, 50, 100, 150):
             vx = x_of(float(v))
             sdraw.rectangle(
@@ -542,8 +545,8 @@ def draw_bottom_stats_4col(
 ) -> None:
     """Render 4 bottom stat columns with computed non-overlapping horizontal placement."""
     f_val = fonts.get("bold", 44)
-    f_lbl = fonts.get("regular", 24)
-    f_sub = fonts.get("regular", 23)
+    f_lbl = fonts.get("regular", 28)
+    f_sub = fonts.get("regular", 28)
 
     col_widths: list[float] = []
     for item in stats:
@@ -775,8 +778,8 @@ def render_speed_story_v3(data: dict[str, Any], fonts: FontBank, out_path: Path)
         return chart_y1 - (tok_s / y_max) * (chart_y1 - chart_y0)
 
     # Y-axis title and gridlines
-    tdraw.text((pad_x, 404), "tok/s", font=fonts.get("regular", 26), fill=GRAY, anchor="lt")
-    f_yax = fonts.get("regular", 24)
+    tdraw.text((pad_x, 404), "tok/s", font=fonts.get("regular", 28), fill=GRAY, anchor="lt")
+    f_yax = fonts.get("regular", 28)
     for tick in (0, 25, 50, 75, 100):
         gy = map_y(float(tick))
         line_col = TRACK if tick == 0 else GRID
@@ -836,8 +839,8 @@ def render_speed_story_v3(data: dict[str, Any], fonts: FontBank, out_path: Path)
 
     # Nodes and labels
     f_pt_val = fonts.get("bold", 30)
-    f_pt_name = fonts.get("medium", 24)
-    f_pt_name_hi = fonts.get("bold", 24)
+    f_pt_name = fonts.get("medium", 28)
+    f_pt_name_hi = fonts.get("bold", 28)
     for idx, (ms, mx, my) in enumerate(zip(milestones, xs, ys)):
         hi = bool(ms.get("highlight"))
         r = 11.0 if hi else 8.5
@@ -878,9 +881,10 @@ def render_speed_story_v3(data: dict[str, Any], fonts: FontBank, out_path: Path)
         draw_text_center(tdraw, mx, chart_y1 + 14, ms["name"], name_font, name_col, anchor="lt")
         if ms.get("hours"):
             hrs_col = MINT if hi else GRAY
-            draw_text_center(tdraw, mx, chart_y1 + 45, ms["hours"], fonts.get("regular", 21), hrs_col, anchor="lt")
+            hw = measure_text(fonts, "regular", 28, ms["hours"])  # may contain "→" (not in Helvetica Neue)
+            draw_mixed_text(tdraw, mx - hw / 2.0, chart_y1 + 50, ms["hours"], fonts, "regular", 28, hrs_col, anchor="lt")
 
-    # Speed range at v014
+    # Speed range at the shipped version
     draw_rule(sdraw, pad_x, width, 862)
     tdraw.text(
         (pad_x, 892),
@@ -911,8 +915,8 @@ def main() -> None:
     data = load_data(args.data)
     fonts = FontBank()
 
-    v7_path = args.out_dir / "speed_card_v8.png"
-    story_path = args.out_dir / "speed_story_v5.png"
+    v7_path = args.out_dir / "speed_card_v9.png"
+    story_path = args.out_dir / "speed_story_v6.png"
 
     render_speed_card_v7(data, fonts, v7_path)
     render_speed_story_v3(data, fonts, story_path)

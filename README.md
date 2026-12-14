@@ -1,13 +1,30 @@
 # Subsecond M4 (`subsecond-m4`)
 
-**Apple9 (M4 Pro / M4 Max) Metal port & agent-serving fork of [DankAttn](https://github.com/Dankpaws/DankAttn)** — running **`Qwen4-35B-A3B`** at **94 tok/s typical (144.5 tok/s peak)** on a single **64 GB Mac mini M4 Pro**, completely offline, with **256K context**, **bit-exact speculative decoding**, and **0 broken tool calls**.
+**Apple9 (M4 Pro / M4 Max) Metal port & agent-serving fork of [DankAttn](https://github.com/Dankpaws/DankAttn)** — running **`Qwen4-35B-A3B`** at **96 tok/s typical (155.3 tok/s peak)** on a single **64 GB Mac mini M4 Pro**, completely offline, with **256K context**, **bit-exact speculative decoding**, and **0 broken tool calls**.
 
 Full technical writeup, methodology, and head-to-head caveats: **[metaxito.com/research/02-subsecond-qwen4/](https://metaxito.com/research/02-subsecond-qwen4/)**
 
 <p align="center">
-  <img src="assets/subsecond-v1-story.png" width="44%" alt="Subsecond v1 optimization curve: 25 to 94 tok/s on Mac mini M4 Pro 64 GB" />
+  <img src="assets/subsecond-v1-story.png" width="44%" alt="Subsecond optimization curve: 25 to 96 tok/s on Mac mini M4 Pro 64 GB" />
   <img src="assets/subsecond-v1-card.png" width="44%" alt="Subsecond v1 spec and benchmark card" />
 </p>
+
+## Latest update: v015 (14 Dec 2026)
+
+<p align="center">
+  <img src="assets/subsecond-v015-update.png" width="44%" alt="Subsecond v015 update on M4 Pro 64 GB: typical 93 to 96 tok/s (+3.4%), coding 143 to 155 (+8.5%), tool calls 115 to 121 (+4.7%), 32K context 100 to 103 (+3.1%)" />
+</p>
+
+One more day of kernel work, same output token for token (26/26 id check, HumanEval+ 164/164 and the 50-request tool probe 50/50 identical to v014):
+
+| Area | v014 → v015 (tok/s) | Update | Since day 1 (25.2 tok/s) |
+|---|---|---|---|
+| Typical (7 prompts, 2K–32K) | 93.3 → **96.5** | **+3.4%** | +283% |
+| Coding (HumanEval+, greedy, think off) | 143.1 → **155.3** | **+8.5%** | +516% |
+| Tool calls (constrained) | 115.3 → **120.7** | **+4.7%** | +379% |
+| Long context (32K prompt) | 99.5 → **102.6** | **+3.1%** | +307% |
+
+What changed: [`09`](patches/09-w4s-moe-skip-dead-block.patch) the MoE verify step skips empty expert blocks (found while auditing [Splash](https://github.com/incoai/splash)), [`10`](patches/10-attn-rows-f32-split-join.patch) parallel split-K matmul join from [DankAttn PR #10](https://github.com/Dankpaws/DankAttn/pull/10) plus f32 attention tiles, [`11`](patches/11-drafter-attn-mma-topk16.patch) drafter attention on the matrix units and an exact faster top-16 (idea from the same Splash audit). "Since day 1" is against the exact M4 baseline without speculation (24.8 / 25.6 tok/s on the 2K / 8K gate prompts); that baseline was not run per area. Day report: [metaxito.com/research/02-subsecond-qwen4/#update-2026-12-14](https://metaxito.com/research/02-subsecond-qwen4/#update-2026-12-14).
 
 ---
 
@@ -25,6 +42,9 @@ Upstream `DankAttn` (`c63ef61`, MIT) assumed M5 NAX cooperative-tensor register 
 | [`06-drafter-penalty.patch`](patches/06-drafter-penalty.patch) | Passes `frequency_penalty` / `presence_penalty` bias into the DFlash2 drafter selector. |
 | [`07-tool-calls.patch`](patches/07-tool-calls.patch) | Coerces `"True"`/`"False"` tool arguments to real JSON booleans (`0/50` string booleans), wires `strict` in `/v1/messages`, and strips `strict` from prompt JSON. |
 | [`08-keep-alive.patch`](patches/08-keep-alive.patch) | Sets uvicorn `timeout_keep_alive=600` to stop socket drops during long agent tool runs. |
+| [`09-w4s-moe-skip-dead-block.patch`](patches/09-w4s-moe-skip-dead-block.patch) | v015: grouped W4S MoE in the verify step runs only the live 8-row block when an expert's rows fit in one (verify `M` 9–16: `50.96 → 44.05 ms` at `M=9`). Bit-exact. |
+| [`10-attn-rows-f32-split-join.patch`](patches/10-attn-rows-f32-split-join.patch) | v015: parallel split-K join in the `mm2` matmuls ([DankAttn PR #10](https://github.com/Dankpaws/DankAttn/pull/10)) + K/V attention tiles staged as f32 once per tile. Bit-exact. |
+| [`11-drafter-attn-mma-topk16.patch`](patches/11-drafter-attn-mma-topk16.patch) | v015: DFlash2 drafter attention on f16 matrix units (`0.546 → 0.267 ms`/round) + exact two-pass top-16 (`0.202 → 0.090 ms`). Drafts byte-identical. |
 
 Also included:
 - [`bin/subsecond-m4-v1`](bin/subsecond-m4-v1) — launch script with our verified Apple9 environment flags + `THINK_BUDGET=8192`.
@@ -60,10 +80,10 @@ chmod +x bin/subsecond-m4-v1
 
 | Benchmark | Setup | Score | Speed / Latency |
 |---|---|---|---|
-| **Terminal-Bench 2.1** | 30 tasks, `pi`, 300 s timeout | **19/30 (63.3%)** *(vs. Inkling-2-Mini 13/30)* | **84 tok/s** *(0.40 s TTFT, 90.4% cache reuse)* |
-| **Tool Calling Probe** | 50 constrained & auto requests | **0/50 broken** | **113–116 tok/s** |
+| **Terminal-Bench 2.1** | 30 tasks, `pi`, 300 s timeout | **19/30 (63.3%)** *(v013)* | **84 tok/s** *(0.40 s TTFT, 90.4% cache reuse)* |
+| **Tool Calling Probe** | 50 constrained & auto requests (v015) | **0/50 broken** | **116–125 tok/s** constrained |
 | **HumanEval+** | Qwen card sampling (3 seeds) | **91.9%** *(152, 150, 150 / 164)* | **108–111 tok/s** |
-| **HumanEval+** | Greedy (think on / think off) | **92.1%** / **90.2%** | **118.2** / **144.5 tok/s** |
+| **HumanEval+** | Greedy (think on v014 / think off v015) | **92.1%** / **90.2%** | **118.2** / **155.3 tok/s** |
 | **GPQA-Diamond** | Qwen card sampling (32K, force-close) | **85.9%** *(170/198; Qwen card 86.9%)* | **86.3 tok/s** |
 | **GPQA-Diamond** | Greedy (8K force-close) | **81.8%** *(162/198 vs. 72.2% unforced)* | **93.2 tok/s** |
 | **256K Long Context** | Single / multi-needle / multi-hop | **15/15** · **12/12** · **3/3** *(to 240K)* | **789–842 tok/s prefill** |
@@ -77,4 +97,4 @@ chmod +x bin/subsecond-m4-v1
 
 - **Engine:** Derived from [Dankpaws/DankAttn](https://github.com/Dankpaws/DankAttn) (**MIT License** — see [`LICENSE`](LICENSE)).
 - **Model & Drafter:** [Alibaba Qwen Team (`Qwen/Qwen4-35B-A3B`)](https://huggingface.co/Qwen/Qwen4-35B-A3B) and [RadixArk (`Qwen4-35B-A3B-Dflash2`)](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (Apache 2.0).
-- **Methodology & Inspirations:** [karpathy/autoresearch](https://github.com/karpathy/autoresearch), [lxe/inference-optimization](https://github.com/lxe/inference-optimization), [lotar/inkling-2-mini-rtx](https://github.com/lotar/inkling-2-mini-rtx), Thinking Machines' *Defeating Nondeterminism in LLM Inference*, AMD ATOM forced acceptance, kernel design ideas (no code) from [Magnitude](https://github.com/magnitudedev/magnitude) (prefill-attention launch shape, GDN row blocks), and head-to-head benchmarking against [Magnitude](https://github.com/magnitudedev/magnitude) and [nanoattention](https://github.com/justrach/nanoattention).
+- **Methodology & Inspirations:** [karpathy/autoresearch](https://github.com/karpathy/autoresearch), [lxe/inference-optimization](https://github.com/lxe/inference-optimization), [lotar/inkling-2-mini-rtx](https://github.com/lotar/inkling-2-mini-rtx), Thinking Machines' *Defeating Nondeterminism in LLM Inference*, AMD ATOM forced acceptance, kernel design ideas (no code) from [Magnitude](https://github.com/magnitudedev/magnitude) (prefill-attention launch shape, GDN row blocks) and from auditing [Splash](https://github.com/incoai/splash) (v015: MoE block skip, drafter attention on matrix units), the split-K join from [DankAttn PR #10](https://github.com/Dankpaws/DankAttn/pull/10), and head-to-head benchmarking against [Magnitude](https://github.com/magnitudedev/magnitude) and [nanoattention](https://github.com/justrach/nanoattention).

@@ -134,6 +134,8 @@ static void pick_split(uint32_t N, uint32_t K, uint32_t gs, uint32_t slots, bool
 // (kernels/mm2.metal W8D_ON). Bit-identical operands. mm_sm (an FMA matvec) still reads the pack's layout:
 // g_w8d_orig maps a repacked buffer back to its pack buffer. Cache: models built with `share` reuse the buffers.
 static id<MTLComputePipelineState> g_mm_sm2[2][3];  // mm_sm, two rows per threadgroup (M >= 4)
+// DFlash2 drafter kernels added 2026-12-14 (df2_attn_mma, exact top-16 v2); file statics, as patches may not touch model.h
+static id<MTLComputePipelineState> k_df2_attn_mma = nil, k_df2_topk16_p1v2 = nil, k_df2_topk16_p2v2 = nil;
 static std::map<std::pair<const void*, size_t>, id<MTLBuffer>> g_w8d_cache;
 static std::map<const void*, std::pair<id<MTLBuffer>, size_t>> g_w8d_orig;
 
@@ -912,10 +914,13 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       k_df2_qkv_rope = C.pipe(df2s, "df2_qkv_rope");
       k_df2_attn = C.pipe(df2s, "df2_attn");
       k_df2_attn_split = C.pipe(df2s, "df2_attn_split");
+      k_df2_attn_mma = C.pipe(df2s, "df2_attn_mma");
       k_df2_attn_reduce = C.pipe(df2s, "df2_attn_reduce");
       if (df2_has_sel) {
         k_df2_topk16_p1 = C.pipe(df2s, "df2_topk16_p1");
         k_df2_topk16_p2 = C.pipe(df2s, "df2_topk16_p2");
+        k_df2_topk16_p1v2 = C.pipe(df2s, "df2_topk16_p1v2");
+        k_df2_topk16_p2v2 = C.pipe(df2s, "df2_topk16_p2v2");
         k_df2_select = C.pipe(df2s, "df2_select");
       }
       k_mm_w4g64_epi3 = mm2pipe(with(b16, {{"WBITS", "4"}, {"GS", "64"}, {"EPI", "3"}}));
@@ -944,7 +949,7 @@ Model::Model(const std::string& pack_dir, uint32_t capacity, const Model* share)
       df2_o_out = C.buf(B * H * 4);
       df2_gu_frag = C.buf(16u * df2_I * 2);
       df2_dn_out = C.buf(B * H * 4);
-      df2_apart = C.buf(B * df2_nh * 8u * 130u * 4);
+      df2_apart = C.buf(B * df2_nh * 32u * 130u * 4);  // up to 32 splits (df2_attn_mma)
       df2_tmp = C.buf(B * 2u * df2_I * 4);
       if (df2_has_sel) {
         df2_hsel = C.buf(B * 256u * 4);

@@ -1,0 +1,60 @@
+09: W4S grouped MoE in the verify step runs only the live 8-row block of an expert when all of that expert's rows
+sit in one block (verify M = 9..16). Before, both blocks ran once M > 8, so the step jumped 36.0 -> 53.4 ms from 8 to 9
+rows. Bit-exact: same tile, same accumulation order. Step M9/12/16: 50.96/58.31/69.68 -> 44.05/51.69/60.89 ms.
+Found while auditing Splash 1.8.1 (incoai/splash) against our verify step; no Splash code used.
+
+diff --git a/engine/kernels/mm2.metal b/engine/kernels/mm2.metal
+index f8046aa..46a8648 100644
+--- a/engine/kernels/mm2.metal
++++ b/engine/kernels/mm2.metal
+@@ -1025,6 +1025,50 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
+         accd[mb][j][0] = 0.0f;
+         accd[mb][j][1] = 0.0f;
+       }
++    // A routed tile whose live rows all sit in one 8-row block runs that block alone. The blocks have
++    // their own accumulators and the same k order, so the live rows' values are the same bits; a dead block's rows
++    // are never stored (epilogues check `live`). xlive is per threadgroup, so the branch is uniform.
++    const uint lv_lo = xlive & 0xFFu, lv_hi = (xlive >> 8) & ((1u << (Mloc[0] - 8u)) - 1u);
++    if (lv_lo == 0u || lv_hi == 0u) {
++      const uint mbs = lv_lo == 0u ? 1u : 0u;
++      simdgroup_matrix<bfloat, 8, 8> bx1[1][4];
++      simdgroup_matrix<float, 8, 8> md1[1][4];
++      float accd1[4][2];
++#pragma clang loop unroll(full)
++      for (int j = 0; j < 4; j++) {
++        md1[0][j] = simdgroup_matrix<float, 8, 8>(0.0f);
++        accd1[j][0] = 0.0f;
++        accd1[j][1] = 0.0f;
++      }
++      for (uint t = 0; t < nks; t += PF) {
++#pragma clang loop unroll(full)
++        for (uint u = 0; u < PF; u++) {
++          if (t + u >= nks) break;
++          const uint ks = ks0 + t + u;
++          w4s_load_b((device const char*)X + size_t(ks) * 1024u, l, mbs, wlv[mbs][0], wlv[mbs][1], wl1, bx1[0]);
++          const WLOAD cur = ring[u][0];
++          if (t + u + PF < nks) ring[u][0] = Wp[size_t(ks + PF) * 32 * WV];
++          w4s_mma<1>(cur, bx1, md1);
++          if ((ks + 1) % KPG == 0) {
++            const device half* sp = Sp + (ks / KPG) * 32;
++#pragma clang loop unroll(full)
++            for (int j = 0; j < 4; j++) {
++              const float sj = float(sp[m0 + 8 * j]);
++              accd1[j][0] = fma(md1[0][j].thread_elements()[0], sj, accd1[j][0]);
++              accd1[j][1] = fma(md1[0][j].thread_elements()[1], sj, accd1[j][1]);
++              md1[0][j] = simdgroup_matrix<float, 8, 8>(0.0f);
++            }
++          }
++        }
++      }
++#pragma clang loop unroll(full)
++      for (int j = 0; j < 4; j++)
++#pragma clang loop unroll(full)
++        for (int e = 0; e < 2; e++) {
++          if (mbs) accd[1][j][e] = accd1[j][e];
++          else accd[0][j][e] = accd1[j][e];
++        }
++    } else
+     for (uint t = 0; t < nks; t += PF) {
+ #pragma clang loop unroll(full)
+       for (uint u = 0; u < PF; u++) {

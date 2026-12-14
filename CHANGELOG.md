@@ -1,5 +1,16 @@
 # Changelog
 
+## subsecond v015 (2026-12-14)
+
+Kernel-only update for `Qwen4-35B-A3B` on Apple9 (Mac mini M4 Pro 64 GB). All changes are bit-exact: id check 26/26,
+HumanEval+ 164/164 and the 50-request tool probe 50/50 token-identical to v014.
+- `patches/09-w4s-moe-skip-dead-block.patch`: verify step skips the empty 8-row MoE block (M 9–16).
+- `patches/10-attn-rows-f32-split-join.patch`: split-K matmul join (DankAttn PR #10) + f32 attention K/V tiles.
+- `patches/11-drafter-attn-mma-topk16.patch`: DFlash2 drafter attention on f16 matrix units + exact two-pass top-16.
+- Speed (tok/s, v014 → v015): typical 7-prompt geomean 93.3 → 96.5 (+3.4%), HumanEval+ think off 143.1 → 155.3 (+8.5%),
+  constrained tool calls 115.3 → 120.7 (+4.7%), 32K prompt 99.5 → 102.6 (+3.1%). TTFT unchanged. Peak footprint 9.2–9.7 GiB
+  (+21.7 GB mapped weights), 0 pageouts on HumanEval+; small flagged pageout counts in the speed suite (21) and tool probe (4).
+
 ## v2026.12.08
 
 ### Cross-Engine Feature Parity & Engine Unification Pass 1 (PR #6)

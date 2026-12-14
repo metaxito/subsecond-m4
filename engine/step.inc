@@ -2060,7 +2060,25 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
     [e dispatchThreadgroups:MTLSizeMake(B, df2_nh + df2_nkv, 1) threadsPerThreadgroup:MTLSizeMake(df2_hd, 1, 1)];
 
     const bool use_split = gpu_acc ? (df2_ctx_pos + MAXM > 128u) : (df2_ctx_pos > 128u);
-    if (use_split) {
+    // DANKATTN_DF2_AMMA=0: the per-(row, 4-head) split attention again; =N: N splits of df2_attn_mma (default 16)
+    static const uint32_t amma_sp = getenv("DANKATTN_DF2_AMMA") ? uint32_t(atoi(getenv("DANKATTN_DF2_AMMA"))) : 16u;
+    const bool use_amma = use_split && amma_sp > 0u && amma_sp <= 32u && k_df2_attn_mma && B == 8u && df2_hd == 128u &&
+                          df2_nh == 8u * df2_nkv && df2_cap % 32u == 0u;
+    if (use_amma) {
+      struct { uint32_t B, nh, nkv, hd, ctx_len, cap, window, n_splits, use_acc; } aa{B, df2_nh, df2_nkv, df2_hd, df2_ctx_pos, df2_cap, df2_window, amma_sp, use_acc};
+      e = rc.op("df2.attn");
+      {
+        const id<MTLBuffer> bufs[8] = {df2_Q, dl.k_cache, dl.v_cache, df2_K_blk, df2_V_blk, df2_apart, nil, acc_buf};
+        bind_df2(e, k_df2_attn_mma, bufs, nullptr, 8u, 6u, &aa, sizeof aa);
+      }
+      [e dispatchThreadgroups:MTLSizeMake(df2_nkv, amma_sp, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      e = rc.op("df2.ared");
+      {
+        const id<MTLBuffer> bufs[3] = {df2_apart, df2_o_frag, nil};
+        bind_df2(e, k_df2_attn_reduce, bufs, nullptr, 3u, 2u, &aa, sizeof aa);
+      }
+      [e dispatchThreadgroups:MTLSizeMake(B, df2_nh, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    } else if (use_split) {
       const uint32_t nsp = 8u;
       struct { uint32_t B, nh, nkv, hd, ctx_len, cap, window, n_splits, use_acc; } aa{B, df2_nh, df2_nkv, df2_hd, df2_ctx_pos, df2_cap, df2_window, nsp, use_acc};
       e = rc.op("df2.attn");
@@ -2156,10 +2174,13 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
   if (df2_has_sel) {
     const uint32_t n_blk = (head->N <= 32768u) ? 16u : 64u;
     struct { uint32_t V_valid, V_pad, mapped, n_blk; } tka{head->N, head->N, mapped ? 1u : 0u, n_blk};
+    // DANKATTN_DF2_TK2=0: the original top-16 kernels (v2: same outputs, register sort + simdgroup pops; 2026-12-14)
+    static const bool tk2_on = !(getenv("DANKATTN_DF2_TK2") && atoi(getenv("DANKATTN_DF2_TK2")) == 0);
+    const bool tkv2 = tk2_on && k_df2_topk16_p1v2 && k_df2_topk16_p2v2 && head->N <= 8u * n_blk * 256u && n_blk * 16u <= 1024u;
     e = rc.op("df2.tk1");
     {
       const id<MTLBuffer> bufs[4] = {logits, df2_pv, df2_pi, nil};
-      bind_df2(e, k_df2_topk16_p1, bufs, nullptr, 4u, 3u, &tka, sizeof tka);
+      bind_df2(e, tkv2 ? k_df2_topk16_p1v2 : k_df2_topk16_p1, bufs, nullptr, 4u, 3u, &tka, sizeof tka);
     }
     [e dispatchThreadgroups:MTLSizeMake(gamma, n_blk, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
@@ -2170,7 +2191,7 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
     {
       const id<MTLBuffer> bufs[6] = {df2_pv, df2_pi, df2_tv, df2_ti, (mapped ? sub_ids.b : df2_ti), nil};
       const NSUInteger offs[6] = {0, 0, 0, 0, (mapped ? sub_ids.off : 0), 0};
-      bind_df2(e, k_df2_topk16_p2, bufs, offs, 6u, 5u, &tka, sizeof tka);
+      bind_df2(e, tkv2 ? k_df2_topk16_p2v2 : k_df2_topk16_p2, bufs, offs, 6u, 5u, &tka, sizeof tka);
     }
     [e dispatchThreadgroups:MTLSizeMake(gamma, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
